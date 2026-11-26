@@ -233,7 +233,7 @@ Global_acc_data_t lasts_self_max_values[SELF_MAX_VALUES_COUNT];
 Global_acc_data_t total_node_max_values[ID_COUNT][NODE_MAX_VALUES_COUNT];
 Global_acc_data_t lasts_node_max_values[ID_COUNT][NODE_MAX_VALUES_COUNT];
 
-static uint8_t self_max_value_index[3] = { 0 };
+static uint8_t lasts_self_max_value_index = 0;
 
 /* USER CODE END 0 */
 
@@ -1401,8 +1401,8 @@ void StartAcquisitionTask(void const * argument)
 	static uint8_t index_rms = 0;
 	static uint8_t mean_count = 0;
 
-	static bool modified[3] = { true, true, true };
 	static uint8_t index_min[3] = { 0 };
+	static uint8_t lasts_index_min = 0;
 	/* Infinite loop */
 	for (;;) {
 		osSemaphoreWait(measureSemHandle, osWaitForever);
@@ -1436,7 +1436,7 @@ void StartAcquisitionTask(void const * argument)
 					mean_sum[i] -= mv_values[i][index_rms];
 					mv_values[i][index_rms] = mv_buffer[i];
 					mean_sum[i] += mv_buffer[i];
-					RMS[i] = sqrt(mean_sum[i] / RMS_WINDOW);
+					RMS[i] = sqrtf(mean_sum[i] / RMS_WINDOW); // utilise la FPU
 				}
 
 //				log_message("test");
@@ -1449,46 +1449,37 @@ void StartAcquisitionTask(void const * argument)
 		index_mean = (index_mean + 1) % ADC_MEAN_WINDOW;
 
 		for (uint16_t i = 0; i < 3; i++) {
-			// if modified
-			if (modified[i]) {
+			if (RMS[i] > total_self_max_values[i][index_min[i]].axes[i]) {
+				Axis_acc_data_t value = { .x = RMS[0], .y = RMS[1], .z = RMS[2], .epoch = 1795436880 };
+
+				total_self_max_values[i][index_min[i]] = value;
+
+
 				for (uint16_t j = 0; j < SELF_MAX_VALUES_COUNT; j++) {
 					if (total_self_max_values[i][j].axes[i] < total_self_max_values[i][index_min[i]].axes[i]) {
 						index_min[i] = j;
 					}
 				}
-
-
-//				for (uint16_t j = 0; j < SELF_MAX_VALUES_COUNT; j++) {
-//					if (self_max_values[i][j].axes[i] > self_max_values[i][self_max_value_index[i]].axes[i]) {
-//						self_max_value_index[i] = j;
-//					}
-//				}
-
-				modified[i] = false;
 			}
-
-
-			if (RMS[i] > total_self_max_values[i][index_min[i]].axes[i]) {
-				Axis_acc_data_t value = { .x = RMS[0], .y = RMS[1], .z = RMS[2],
-						.epoch = 1795436880 };
-
-				total_self_max_values[i][index_min[i]] = value;
-				log_message(
-						"New : %" PRIu16 " max value, at index : %" PRIu16 ", to RMS : X : %" PRIu16 ", Y : %" PRIu16 ", Z : %" PRIu16,
-						i, index_min[i], RMS[0], RMS[1], RMS[2]);
-
-				modified[i] = true;
-			}
-
-
 		}
 
-		uint16_t RMS_global = sqrt(RMS[0]*RMS[0] + RMS[1]*RMS[1] + RMS[2]*RMS[2]);
-		Global_acc_data_t value = { .RMS = RMS_global, .epoch = 1795436880 };
+		uint16_t RMS_global = sqrtf((uint32_t)RMS[0]*RMS[0] + (uint32_t)RMS[1]*RMS[1] + (uint32_t)RMS[2]*RMS[2]);
 
 
+		if (RMS_global > lasts_self_max_values[lasts_index_min].RMS) {
+			Global_acc_data_t value = { .RMS = RMS_global, .epoch = 1795436880 };
+			lasts_self_max_values[lasts_index_min] = value;
 
+			if (RMS_global > lasts_self_max_values[lasts_self_max_value_index].RMS) {
+				lasts_self_max_value_index = lasts_index_min;
+			}
 
+			for (uint16_t j = 0; j < SELF_MAX_VALUES_COUNT; j++) {
+				if (lasts_self_max_values[j].RMS < lasts_self_max_values[lasts_index_min].RMS) {
+					lasts_index_min = j;
+				}
+			}
+		}
 	}
   /* USER CODE END StartAcquisitionTask */
 }
