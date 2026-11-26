@@ -125,6 +125,8 @@ void StartGatekeeperFRAM(void const * argument);
 #define ADC_TO_MV_FACTOR	(ADC_VREF_MV / (ADC_MAX_VALUE * ADC_MEAN_WINDOW))
 #define RMS_WINDOW			10
 
+#define ID						6
+
 #define SELF_MAX_VALUES_COUNT	10
 #define NODE_MAX_VALUES_COUNT	1
 #define ID_COUNT 				13
@@ -141,7 +143,7 @@ void StartGatekeeperFRAM(void const * argument);
 #define Y 1
 #define Z 2
 
-const static uint8_t ID = 8;
+//const static uint8_t ID = 8;
 
 //static struct udp_pcb *ntp_pcb;
 static bool is_synced = false;
@@ -807,56 +809,103 @@ void format_data_json(char *buffer, size_t buffer_size, const Axis_acc_data_t *d
 			ID, data->epoch, data->x, data->y, data->z, test);
 }
 
-static bool json_get_string(const char *json, const char *key, char *dest,
-		size_t max_len) {
+static bool json_get_string(const char *json, const char *key, char *dest, size_t max_len) {
 	char *pos = strstr(json, key);
-	if (!pos)
-		return false;
+	if (!pos) return false;
 
 	pos = strchr(pos + strlen(key), ':');
-	if (!pos)
-		return false;
+	if (!pos) return false;
 
 	pos = strchr(pos + 1, '"');
-	if (!pos)
-		return false;
+	if (!pos) return false;
 	pos++; // Début de la valeur
 
 	char *end = strchr(pos, '"');
-	if (!end)
-		return false;
+	if (!end) return false;
 
-	size_t len = (size_t) (end - pos);
+	size_t len = end - pos;
 	if (len >= max_len)
 		len = max_len - 1;
 
-	memcpy(dest, pos, len);
+	strncpy(dest, pos, len);
 	dest[len] = '\0';
 	return true;
 }
 
-static bool json_get_uint16(const char *json, const char *key,
-		uint16_t *out_val) {
-	char *pos = strstr(json, key);
-	if (!pos)
-		return false;
+static bool json_get_uint16(const char *json, const char *key, uint16_t *out_val) {
+	char *pos = strstr(json, key); // ptr of index of first occurrence of string
+	if (!pos) return false;
 
-	pos = strchr(pos + strlen(key), ':');
-	if (!pos)
-		return false;
-	pos++;
+	pos = strchr(pos + strlen(key), ':'); // ptr of index of first occurrence of character
+	if (!pos) return false;
+	pos++; // next character
 
-	while (*pos && isspace((unsigned char )*pos)) {
-		pos++;
+	*out_val = (uint16_t) strtol(pos, NULL, 10); // str to long int, ignore all spaces
+	return true;
+}
+
+static bool json_get_id(const char *json, uint8_t *out_val) {
+	char *pos = strchr(json, '-'); // ptr of index of first occurrence of character
+	if (!pos) return false;
+	pos++; // next character
+
+	*out_val = (uint8_t) strtol(pos, NULL, 10); // str to long int, ignore all spaces, base 10
+	return true;
+}
+
+bool process_data_message(const char *rx_buffer, const uint8_t buf_len) {
+	char id_char[10];
+	uint8_t id;
+	char timestamp[24];
+	uint16_t RMS;
+
+	if (! json_get_string(rx_buffer, "id", id_char, sizeof(id_char))) {
+		return false;
+	}
+	if (! json_get_id(id_char, &id)) {
+		return false;
+	}
+	if (! json_get_string(rx_buffer, "timestamp", timestamp, sizeof(timestamp))) {
+		return false;
+	}
+	if (! json_get_uint16(rx_buffer, "Norme RMS", &RMS)) {
+		return false;
 	}
 
-	char *endptr;
-	long val = strtol(pos, &endptr, 10);
-	if (pos == endptr)
-		return false;
+	snprintf(rx_buffer, buf_len,
+				"{\"type\": \"data\",\"id\": \"nucleo-%02u\",\"timestamp\": \"%s\","
+						"\"acceleration\": {\"Norme RMS\": %d},\"status\": \"normal\"}",
+				id, timestamp, RMS);
+	log_message(rx_buffer);
+}
 
-	*out_val = (uint16_t) val;
-	return true;
+bool process_presence_message(const char *rx_buffer, const uint8_t buf_len) {
+	char id_char[10];
+	uint8_t id;
+	char ip_char[20];
+	char timestamp[24];
+
+	if (! json_get_string(rx_buffer, "id", id_char, sizeof(id_char))) {
+		log_message("BROAD : msg process error : id char");
+		return false;
+	}
+	if (! json_get_id(id_char, &id)) {
+		log_message("BROAD : msg process error : id num");
+		return false;
+	}
+	if (! json_get_string(rx_buffer, "ip", ip_char, sizeof(ip_char))) {
+		log_message("BROAD : msg process error : ip char");
+		return false;
+	}
+	if (! json_get_string(rx_buffer, "timestamp", timestamp, sizeof(timestamp))) {
+		log_message("BROAD : msg process error : timestamp char");
+		return false;
+	}
+
+	snprintf(rx_buffer, buf_len,
+				"{\"type\": \"presence\",\"id\": \"nucleo-%02u\",\"ip\": \"%s\",\"timestamp\": \"%s\"}",
+				id, ip_char, timestamp);
+	log_message(rx_buffer);
 }
 
 //bool parse_json_message(const char *raw_data, size_t data_len, Message_data_t *msg) {
@@ -1022,13 +1071,13 @@ void log_message(const char *format, ...) {
 
 void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request, uint16_t req_len) {
 	if (!netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
-		log_message("Device is not ready!\r\n");
+		log_message("NTP : Device is not ready!\r\n");
 		return;
 	}
 
 	conn = netconn_new(NETCONN_UDP); // New UDP connection
 	if (conn == NULL) {
-        log_message("Failed to create netconn!\r\n");
+        log_message("NTP : Failed to create netconn!\r\n");
         return;
 	}
 	netconn_set_recvtimeout(conn, 2000);
@@ -1056,27 +1105,27 @@ void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request
 							timeinfo = gmtime(&rawtime);
 //							config_RTC(); // Mise à jour de la RTC I2C
 							is_synced = true;
-							log_message("NTP Sync OK : %" PRIu32, timestamp);
+							log_message("NTP : Sync OK : %" PRIu32, timestamp);
 						} else {
-							log_message("Length error! % \r\n" PRIu16, req_len);
+							log_message("NTP : Length error! % \r\n" PRIu16, req_len);
 						}
 						netbuf_delete(recv_buf);
 					} else {
-						log_message("Receive error!\r\n");
+						log_message("NTP : Receive error!\r\n");
 					}
 				} else {
-					log_message("Send error!\r\n");
+					log_message("NTP : Send error!\r\n");
 				}
 
 			} else {
-				log_message("Alloc Buffer error!\r\n");
+				log_message("NTP : Alloc Buffer error!\r\n");
 			}
 			netbuf_delete(send_buf);
 		} else {
-			log_message("Buffer error!\r\n");
+			log_message("NTP : Buffer error!\r\n");
 		}
 	} else {
-		log_message("Failed to connect to NTP!\r\n");
+		log_message("NTP : Failed to connect to NTP!\r\n");
 	}
 
 	netconn_delete(conn);
@@ -1329,9 +1378,11 @@ void StartServerTask(void const * argument)
 	for (;;) {
 		if (netconn_accept(conn, &newconn) == ERR_OK) {
 			if (netconn_recv(newconn, &buf) == ERR_OK) {
-				netbuf_data(buf, (void**) &data, &len);
-//				data[len] = '\0';
-//				log_message("[SERVER] Received : %s\r\n.", data);
+				netbuf_data(buf, (void**) &data, &len); // without end of string character
+				data[len] = '\0';
+				log_message("[SERVER] Received : %s\r\n.", data);
+				process_data_message(data, len);
+
 //				log_message("[SERVER] Received : %.*s\r\n.", len, data); // Force l'arret de la lecture après len
 //				if (parse_json_message(data, strlen(data), &data_test)) {
 //					log_message("Test : %s | X=%d Y=%d Z=%d\r\n",
@@ -1340,9 +1391,9 @@ void StartServerTask(void const * argument)
 //							data_test.acceleration.y,
 //							data_test.acceleration.z);
 //				}
-				char buffer[192];
+//				char buffer[192];
 //				format_json_compact(buffer, sizeof(buffer), &data_test);
-				log_message("[SERVER] Received : %s\r\n.", buffer);
+//				log_message("[SERVER] Received : %s\r\n.", buffer);
 
 				netbuf_delete(buf);
 //				Send_message(data);
@@ -1599,18 +1650,28 @@ void StartBroadcastReadTask(void const * argument)
 				}
 				netbuf_copy(buf, rx_buffer, len); // copy the message in the buffer
 
-				log_message(rx_buffer);
-				ip_addr_t *sender_ip = netbuf_fromaddr(buf);
-				u16_t sender_port = netbuf_fromport(buf);
-				log_message(ipaddr_ntoa(sender_ip)); // !!!! ntoa utilise un buffer unique
+//				log_message(rx_buffer);
+//				ip_addr_t *sender_ip = netbuf_fromaddr(buf);
+//				u16_t sender_port = netbuf_fromport(buf);
+//				log_message(ipaddr_ntoa(sender_ip)); // !!!! ntoa utilise un buffer unique
+
+				process_presence_message(rx_buffer, sizeof(rx_buffer));
+//				if (! process_presence_message(rx_buffer, sizeof(rx_buffer))) {
+//					log_message("BROAD : msg process error");
+//				}
 
 				netbuf_delete(buf); // Free the buffer
+			} else {
+				log_message("BROAD : recv error");
 			}
 		} else {
 			conn = netconn_new(NETCONN_UDP); // New UDP connection
 			if (conn != NULL) {
 				ip_set_option(conn->pcb.ip, SOF_BROADCAST); // Enable broadcast on the connexion
-				netconn_bind(conn, IP_ADDR_ANY, 12347); // From any address at the port 12345
+				err_t err = netconn_bind(conn, IP_ADDR_ANY, 12347); // From any address at the port 12345
+				if (err != ERR_OK) {
+					log_message("BROAD : Error conn bind");
+				}
 			} else {
 				osDelay(1000); // wait before retry
 			}
