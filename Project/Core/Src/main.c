@@ -79,9 +79,12 @@ osThreadId masterTaskHandle;
 osThreadId BroadcastSendTaHandle;
 osThreadId BroadcastReadTaHandle;
 osThreadId GatekeeperFRAMHandle;
+osThreadId GT_FRAMHandle;
 osMessageQId messageQueueHandle;
+osMessageQId SPIQueueHandle;
 osSemaphoreId measureSemHandle;
 osSemaphoreId pauseSemHandle;
+osSemaphoreId SPI_modifHandle;
 /* USER CODE BEGIN PV */
 
 /* USER CODE END PV */
@@ -106,6 +109,7 @@ void StartmasterTask(void const * argument);
 void StartBroadcastSendTask(void const * argument);
 void StartBroadcastReadTask(void const * argument);
 void StartGatekeeperFRAM(void const * argument);
+void StartGT_FRAM(void const * argument);
 
 /* USER CODE BEGIN PFP */
 
@@ -142,6 +146,13 @@ void StartGatekeeperFRAM(void const * argument);
 #define X 0
 #define Y 1
 #define Z 2
+
+#define G_THRESHOLD_MAX 1.2f
+#define G_THRESHOLD_MIN 0.8f
+#define NUMBER_ID_DETECTION 0.75f
+
+#define G0 			1650 // mv
+#define STEP_G		350 // mv par g
 
 //const static uint8_t ID = 8;
 
@@ -188,6 +199,13 @@ typedef struct {
 	char text[MAX_MSG_LEN];
 } Message_t;
 
+typedef struct{
+	bool RD;
+	uint32_t addr_FRAM;	//adresse dans la FRAM
+	uint32_t *addr_data; // adresse de la donnée source à écrire et adresse de la donnée dans la quelle la fonction écrit les données lues
+	uint8_t length; // nombre d'octets de la donnée à écrire/lire
+}SPI_req_t;
+
 extern struct netif gnetif;
 
 void log_message(const char *format, ...);
@@ -198,6 +216,9 @@ void ntp_receive(void *arg, struct udp_pcb *pcb, struct pbuf *p,
 		const ip_addr_t *addr, u16_t port);
 void Send_message(char *message);
 uint8_t bcd_to_dec(uint8_t val);
+uint8_t Detection();
+float Transform_g(uint16_t tension);
+uint32_t Determine_addr(uint8_t id, uint8_t data_name);
 
 volatile uint16_t adc_value[3] = { 0 };
 
@@ -290,6 +311,10 @@ int main(void)
   osSemaphoreDef(pauseSem);
   pauseSemHandle = osSemaphoreCreate(osSemaphore(pauseSem), 1);
 
+  /* definition and creation of SPI_modif */
+  osSemaphoreDef(SPI_modif);
+  SPI_modifHandle = osSemaphoreCreate(osSemaphore(SPI_modif), 1);
+
   /* USER CODE BEGIN RTOS_SEMAPHORES */
 	/* add semaphores, ... */
   /* USER CODE END RTOS_SEMAPHORES */
@@ -302,6 +327,10 @@ int main(void)
   /* definition and creation of messageQueue */
   osMessageQDef(messageQueue, 8, Message_t);
   messageQueueHandle = osMessageCreate(osMessageQ(messageQueue), NULL);
+
+  /* definition and creation of SPIQueue */
+  osMessageQDef(SPIQueue, 16, uint32_t);
+  SPIQueueHandle = osMessageCreate(osMessageQ(SPIQueue), NULL);
 
   /* USER CODE BEGIN RTOS_QUEUES */
 	messageQueueHandle = xQueueCreate(16, sizeof(Message_t));
@@ -348,6 +377,10 @@ int main(void)
   /* definition and creation of GatekeeperFRAM */
   osThreadDef(GatekeeperFRAM, StartGatekeeperFRAM, osPriorityBelowNormal, 0, 256);
   GatekeeperFRAMHandle = osThreadCreate(osThread(GatekeeperFRAM), NULL);
+
+  /* definition and creation of GT_FRAM */
+  osThreadDef(GT_FRAM, StartGT_FRAM, osPriorityIdle, 0, 128);
+  GT_FRAMHandle = osThreadCreate(osThread(GT_FRAM), NULL);
 
   /* USER CODE BEGIN RTOS_THREADS */
 	/* add threads, ... */
@@ -769,6 +802,62 @@ static void MX_GPIO_Init(void)
 }
 
 /* USER CODE BEGIN 4 */
+uint32_t Determine_addr(uint8_t id, uint8_t data_name)
+{
+	uint32_t addr;
+	if (id == self)
+	{
+		addr = data_name * number_struc * 10 * Length_Axis_acc_data_t; //number_struct*10 car self
+		// si x -> 0
+		// si y -> 1 * 1 * 10 structure * 10octets
+		// si z -> 2 * 1 * 10 structure * 10octets
+		return addr;
+	}
+	else
+	{
+		addr = 3 * number_struc * 10 * Length_Axis_acc_data_t + // du à la structure de self
+		id * Length_Global_acc_data_t * number_struc * 3 ; // du à la structure des précédents id
+		return addr;
+	}
+}
+
+
+float Transform_g(uint16_t tension)
+{
+	return (tension - G0)/ step_g;
+}
+
+
+
+uint8_t Detection()
+{
+	uint8_t number_detection = 0;
+	uint8_t number_id_max = 0;
+	if (lasts_self_max_values[lasts_self_max_value_index].RMS > G_threshold_max || lasts_self_max_values[lasts_self_max_value_index].RMS < G_threshold_min )
+	{
+		number_detection ++;
+		uint32_t epoch_self = lasts_self_max_values[lasts_self_max_value_index].epoch;
+		for (int8_t number_id = 0; number_id < ID_COUNT ; number_id ++)
+		{
+			if (lasts_node_max_values[number_id].epoch >  epoch_self - 80)
+			{
+				number_id_max ++;
+				if (Transform_g(lasts_node_max_values[number_id].rms) > G_threshold || Transform_g(lasts_node_max_values[number_id].rms) < G_threshold )
+					number_detection ++;
+			}
+		}
+	}
+	if (number_detection > number_id_max*Number_id_detection)
+	{
+		return 1; //détection
+	}
+	else
+	{
+		return 0;
+	}
+}
+
+
 uint8_t bcd_to_dec(uint8_t val) {
 	return ((val >> 4) * 10) + (val & 0x0F);
 }
@@ -1696,6 +1785,72 @@ void StartGatekeeperFRAM(void const * argument)
     osDelay(1);
   }
   /* USER CODE END StartGatekeeperFRAM */
+}
+
+/* USER CODE BEGIN Header_StartGT_FRAM */
+/**
+* @brief Function implementing the GT_FRAM thread.
+* @param argument: Not used
+* @retval None
+*/
+/* USER CODE END Header_StartGT_FRAM */
+void StartGT_FRAM(void const * argument)
+{
+  /* USER CODE BEGIN StartGT_FRAM */
+	osEvent event;
+
+
+	SPI_req_t SPI_request;
+
+	uint8_t conf[4];
+  /* Infinite loop */
+  for(;;)
+  {
+	  event = osMessageGet(SPIQueueHandle, osWaitForever); // on passe une structure qui contient les données de la structure Acc_data_t
+
+	SPI_request = *(SPI_req_t *)event.value.v;
+
+	if (SPI_request.RD == 0) // Écriture FRAM
+	{
+
+		conf[0] = Write_EN;
+		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port,FRAM_NCS_Pin, GPIO_PIN_RESET);
+		HAL_SPI_Transmit(&hspi4, &conf[0], 1, 100);
+		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin,  GPIO_PIN_SET);
+
+
+		conf[0] = Write;
+		conf[1] = (uint8_t)((SPI_request.addr_FRAM >> 16) & 0xFF);
+		conf[2] = (uint8_t)((SPI_request.addr_FRAM >> 8) & 0xFF);
+		conf[3] = (uint8_t)(SPI_request.addr_FRAM & 0xFF);
+
+		// 5 données de 16 bits par structures * 10 au maximum -> 50 + 32 bits d'adresses (19 bits d'adresse) -> 2 + configuration (READ & Write) -> 1
+		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port,FRAM_NCS_Pin,GPIO_PIN_RESET);
+		HAL_SPI_Transmit(&hspi4, conf, 4, 100);
+		HAL_SPI_Transmit(&hspi4, (uint8_t *) SPI_request.addr_data, SPI_request.length, 100); // les datats écrites sont passées sous formes de tableau de uint16 et la longeur correspond au nombre de structures passées
+		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port,FRAM_NCS_Pin, GPIO_PIN_SET);
+	}
+	else // Lecture FRAM
+	{
+		conf[0] = Read;
+		conf[1] = (uint8_t)((SPI_request.addr_FRAM >> 16) & 0xFF);
+		conf[2] = (uint8_t)((SPI_request.addr_FRAM >> 8) & 0xFF);
+		conf[3] = (uint8_t)(SPI_request.addr_FRAM & 0xFF);
+
+		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port,FRAM_NCS_Pin,GPIO_PIN_RESET);
+		HAL_SPI_Transmit(&hspi4, conf, 4, 100);
+		HAL_SPI_Receive(&hspi4, (uint8_t *) SPI_request.addr_data , SPI_request.length, 100);
+		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
+
+	}
+
+	// Désactivation FRAM
+
+	// Signaler la fin de l'opération
+
+	osSemaphoreRelease(SPI_modifHandle);
+  }
+  /* USER CODE END StartGT_FRAM */
 }
 
 /**
