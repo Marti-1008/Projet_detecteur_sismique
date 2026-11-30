@@ -63,6 +63,8 @@ I2C_HandleTypeDef hi2c1;
 
 RTC_HandleTypeDef hrtc;
 
+SPI_HandleTypeDef hspi4;
+
 TIM_HandleTypeDef htim2;
 
 UART_HandleTypeDef huart3;
@@ -79,12 +81,12 @@ osThreadId masterTaskHandle;
 osThreadId BroadcastSendTaHandle;
 osThreadId BroadcastReadTaHandle;
 osThreadId GatekeeperFRAMHandle;
-osThreadId GT_FRAMHandle;
 osMessageQId messageQueueHandle;
 osMessageQId SPIQueueHandle;
+osMutexId SPIMutexHandle;
+osMutexId nodePresenceMutexHandle;
 osSemaphoreId measureSemHandle;
 osSemaphoreId pauseSemHandle;
-osSemaphoreId SPI_modifHandle;
 /* USER CODE BEGIN PV */
 
 /* USER CODE END PV */
@@ -99,17 +101,17 @@ static void MX_TIM2_Init(void);
 static void MX_ADC1_Init(void);
 static void MX_USART3_UART_Init(void);
 static void MX_I2C1_Init(void);
-void StartDefaultTask(void const * argument);
-void startLogMessageTask(void const * argument);
-void startClientTask(void const * argument);
-void StartServerTask(void const * argument);
-void StartHeartBeatTask(void const * argument);
-void StartAcquisitionTask(void const * argument);
-void StartmasterTask(void const * argument);
-void StartBroadcastSendTask(void const * argument);
-void StartBroadcastReadTask(void const * argument);
-void StartGatekeeperFRAM(void const * argument);
-void StartGT_FRAM(void const * argument);
+static void MX_SPI4_Init(void);
+void StartDefaultTask(void const *argument);
+void startLogMessageTask(void const *argument);
+void startClientTask(void const *argument);
+void StartServerTask(void const *argument);
+void StartHeartBeatTask(void const *argument);
+void StartAcquisitionTask(void const *argument);
+void StartmasterTask(void const *argument);
+void StartBroadcastSendTask(void const *argument);
+void StartBroadcastReadTask(void const *argument);
+void StartGatekeeperFRAM(void const *argument);
 
 /* USER CODE BEGIN PFP */
 
@@ -137,7 +139,7 @@ void StartGT_FRAM(void const * argument);
 
 #define SELF_ID	255
 #define AXIS_DATA_STRUCT_LEN 	10
-#define GLOBAL_DATA_STRUCT_LEN	10
+#define GLOBAL_DATA_STRUCT_LEN	6
 
 #define READ	0b00000011
 #define WRITE   0b00000010
@@ -147,12 +149,14 @@ void StartGT_FRAM(void const * argument);
 #define Y 1
 #define Z 2
 
-#define G_THRESHOLD_MAX 1.2f
-#define G_THRESHOLD_MIN 0.8f
-#define NUMBER_ID_DETECTION 0.75f
+//#define G_THRESHOLD_MAX 1.2f
+//#define G_THRESHOLD_MIN 0.8f
+#define G_THRESHOLD_MAX 1.05f
+#define G_THRESHOLD_MIN 0.95f
+#define ALARM_RATIO 0.75f
 
-#define G0 			1650 // mv
-#define STEP_G		350 // mv par g
+#define MV_0G 			1650 // mv
+#define SENSIVITY_ACC	350  // mv par g
 
 //const static uint8_t ID = 8;
 
@@ -163,10 +167,9 @@ typedef enum {
 	STATUS_NORMAL = 0, STATUS_ALERTE = 1
 } Status_t;
 
-static const char *const STATUS_STRINGS[] = { [STATUS_NORMAL] = "normal",
-		[STATUS_ALERTE] = "alerte" };
+static const char *const STATUS_STRINGS[] = { [STATUS_NORMAL] = "normal", [STATUS_ALERTE] = "alerte" };
 
-typedef struct {
+typedef struct __attribute__((packed)) {
 	union {
 		struct {
 			uint16_t x;
@@ -178,7 +181,7 @@ typedef struct {
 	uint32_t epoch;
 } Axis_acc_data_t;
 
-typedef struct {
+typedef struct __attribute__((packed)) {
 	uint16_t RMS;
 	uint32_t epoch;
 } Global_acc_data_t;
@@ -199,12 +202,21 @@ typedef struct {
 	char text[MAX_MSG_LEN];
 } Message_t;
 
-typedef struct{
-	bool RD;
+typedef struct {
+	bool Read_NWrite; // 0 : Write | 1 : Read
 	uint32_t addr_FRAM;	//adresse dans la FRAM
-	uint32_t *addr_data; // adresse de la donnée source à écrire et adresse de la donnée dans la quelle la fonction écrit les données lues
+	uint32_t *ptr_data; // adresse de la donnée source à écrire et adresse de la donnée dans la quelle la fonction écrit les données lues
 	uint8_t length; // nombre d'octets de la donnée à écrire/lire
-}SPI_req_t;
+} SPI_req_t;
+
+typedef struct {
+	bool is_active;
+	uint8_t id_num;
+	ip_addr_t ip;
+	uint32_t epoch;
+} Node_presence_t;
+
+uint32_t epoch;
 
 extern struct netif gnetif;
 
@@ -212,13 +224,13 @@ void log_message(const char *format, ...);
 //void sync_rtc_with_ntp();
 //void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request);
 void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request, uint16_t req_len);
-void ntp_receive(void *arg, struct udp_pcb *pcb, struct pbuf *p,
-		const ip_addr_t *addr, u16_t port);
+void ntp_receive(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port);
 void Send_message(char *message);
 uint8_t bcd_to_dec(uint8_t val);
-uint8_t Detection();
+bool Detection();
 float Transform_g(uint16_t tension);
 uint32_t Determine_addr(uint8_t id, uint8_t data_name);
+uint32_t get_epoch_time(uint8_t sec, uint8_t min, uint8_t hour, uint8_t day, uint8_t month, uint8_t year);
 
 volatile uint16_t adc_value[3] = { 0 };
 
@@ -250,613 +262,644 @@ char RTC_timestamp_char[30];
 
 struct tm *timeinfo;
 
-Axis_acc_data_t total_self_max_values[3][SELF_MAX_VALUES_COUNT];
-Global_acc_data_t lasts_self_max_values[SELF_MAX_VALUES_COUNT];
+Axis_acc_data_t total_self_max_values[3][SELF_MAX_VALUES_COUNT] = { 0 };
+Global_acc_data_t lasts_self_max_values[SELF_MAX_VALUES_COUNT] = { 0 };
 
-Global_acc_data_t total_node_max_values[ID_COUNT][NODE_MAX_VALUES_COUNT];
-Global_acc_data_t lasts_node_max_values[ID_COUNT][NODE_MAX_VALUES_COUNT];
+Global_acc_data_t total_node_max_values[ID_COUNT][NODE_MAX_VALUES_COUNT] = { 0 };
+Global_acc_data_t lasts_node_max_values[ID_COUNT][NODE_MAX_VALUES_COUNT] = { 0 };
 
 static uint8_t lasts_self_max_value_index = 0;
+
+Node_presence_t nodes_presence[ID_COUNT] = { 0 };
 
 /* USER CODE END 0 */
 
 /**
-  * @brief  The application entry point.
-  * @retval int
-  */
-int main(void)
-{
-  /* USER CODE BEGIN 1 */
+ * @brief  The application entry point.
+ * @retval int
+ */
+int main(void) {
+	/* USER CODE BEGIN 1 */
 
-  /* USER CODE END 1 */
+	/* USER CODE END 1 */
 
-  /* MCU Configuration--------------------------------------------------------*/
+	/* MCU Configuration--------------------------------------------------------*/
 
-  /* Reset of all peripherals, Initializes the Flash interface and the Systick. */
-  HAL_Init();
+	/* Reset of all peripherals, Initializes the Flash interface and the Systick. */
+	HAL_Init();
 
-  /* USER CODE BEGIN Init */
+	/* USER CODE BEGIN Init */
 
-  /* USER CODE END Init */
+	/* USER CODE END Init */
 
-  /* Configure the system clock */
-  SystemClock_Config();
+	/* Configure the system clock */
+	SystemClock_Config();
 
-  /* USER CODE BEGIN SysInit */
+	/* USER CODE BEGIN SysInit */
 
-  /* USER CODE END SysInit */
+	/* USER CODE END SysInit */
 
-  /* Initialize all configured peripherals */
-  MX_GPIO_Init();
-  MX_DMA_Init();
-  MX_USB_OTG_FS_PCD_Init();
-  MX_RTC_Init();
-  MX_TIM2_Init();
-  MX_ADC1_Init();
-  MX_USART3_UART_Init();
-  MX_I2C1_Init();
-  /* USER CODE BEGIN 2 */
-  /* USER CODE END 2 */
+	/* Initialize all configured peripherals */
+	MX_GPIO_Init();
+	MX_DMA_Init();
+	MX_USB_OTG_FS_PCD_Init();
+	MX_RTC_Init();
+	MX_TIM2_Init();
+	MX_ADC1_Init();
+	MX_USART3_UART_Init();
+	MX_I2C1_Init();
+	MX_SPI4_Init();
+	/* USER CODE BEGIN 2 */
+	/* USER CODE END 2 */
 
-  /* USER CODE BEGIN RTOS_MUTEX */
+	/* Create the mutex(es) */
+	/* definition and creation of SPIMutex */
+	osMutexDef(SPIMutex);
+	SPIMutexHandle = osMutexCreate(osMutex(SPIMutex));
+
+	/* definition and creation of nodePresenceMutex */
+	osMutexDef(nodePresenceMutex);
+	nodePresenceMutexHandle = osMutexCreate(osMutex(nodePresenceMutex));
+
+	/* USER CODE BEGIN RTOS_MUTEX */
 	/* add mutexes, ... */
-  /* USER CODE END RTOS_MUTEX */
+	/* USER CODE END RTOS_MUTEX */
 
-  /* Create the semaphores(s) */
-  /* definition and creation of measureSem */
-  osSemaphoreDef(measureSem);
-  measureSemHandle = osSemaphoreCreate(osSemaphore(measureSem), 1);
+	/* Create the semaphores(s) */
+	/* definition and creation of measureSem */
+	osSemaphoreDef(measureSem);
+	measureSemHandle = osSemaphoreCreate(osSemaphore(measureSem), 1);
 
-  /* definition and creation of pauseSem */
-  osSemaphoreDef(pauseSem);
-  pauseSemHandle = osSemaphoreCreate(osSemaphore(pauseSem), 1);
+	/* definition and creation of pauseSem */
+	osSemaphoreDef(pauseSem);
+	pauseSemHandle = osSemaphoreCreate(osSemaphore(pauseSem), 1);
 
-  /* definition and creation of SPI_modif */
-  osSemaphoreDef(SPI_modif);
-  SPI_modifHandle = osSemaphoreCreate(osSemaphore(SPI_modif), 1);
-
-  /* USER CODE BEGIN RTOS_SEMAPHORES */
+	/* USER CODE BEGIN RTOS_SEMAPHORES */
 	/* add semaphores, ... */
-  /* USER CODE END RTOS_SEMAPHORES */
+	/* USER CODE END RTOS_SEMAPHORES */
 
-  /* USER CODE BEGIN RTOS_TIMERS */
+	/* USER CODE BEGIN RTOS_TIMERS */
 	/* start timers, add new ones, ... */
-  /* USER CODE END RTOS_TIMERS */
+	/* USER CODE END RTOS_TIMERS */
 
-  /* Create the queue(s) */
-  /* definition and creation of messageQueue */
-  osMessageQDef(messageQueue, 8, Message_t);
-  messageQueueHandle = osMessageCreate(osMessageQ(messageQueue), NULL);
+	/* Create the queue(s) */
+	/* definition and creation of messageQueue */
+	osMessageQDef(messageQueue, 8, Message_t);
+	messageQueueHandle = osMessageCreate(osMessageQ(messageQueue), NULL);
 
-  /* definition and creation of SPIQueue */
-  osMessageQDef(SPIQueue, 16, uint32_t);
-  SPIQueueHandle = osMessageCreate(osMessageQ(SPIQueue), NULL);
+	/* definition and creation of SPIQueue */
+	osMessageQDef(SPIQueue, 16, uint32_t);
+	SPIQueueHandle = osMessageCreate(osMessageQ(SPIQueue), NULL);
 
-  /* USER CODE BEGIN RTOS_QUEUES */
+	/* USER CODE BEGIN RTOS_QUEUES */
 	messageQueueHandle = xQueueCreate(16, sizeof(Message_t));
+	SPIQueueHandle = xQueueCreate(16, sizeof(SPI_req_t));
 	/* add queues, ... */
-  /* USER CODE END RTOS_QUEUES */
+	/* USER CODE END RTOS_QUEUES */
 
-  /* Create the thread(s) */
-  /* definition and creation of defaultTask */
-  osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 512);
-  defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
+	/* Create the thread(s) */
+	/* definition and creation of defaultTask */
+	osThreadDef(defaultTask, StartDefaultTask, osPriorityNormal, 0, 512);
+	defaultTaskHandle = osThreadCreate(osThread(defaultTask), NULL);
 
-  /* definition and creation of logMessageTask */
-  osThreadDef(logMessageTask, startLogMessageTask, osPriorityBelowNormal, 0, 256);
-  logMessageTaskHandle = osThreadCreate(osThread(logMessageTask), NULL);
+	/* definition and creation of logMessageTask */
+	osThreadDef(logMessageTask, startLogMessageTask, osPriorityBelowNormal, 0, 256);
+	logMessageTaskHandle = osThreadCreate(osThread(logMessageTask), NULL);
 
-  /* definition and creation of clientTask */
-  osThreadDef(clientTask, startClientTask, osPriorityBelowNormal, 0, 256);
-  clientTaskHandle = osThreadCreate(osThread(clientTask), NULL);
+	/* definition and creation of clientTask */
+	osThreadDef(clientTask, startClientTask, osPriorityBelowNormal, 0, 256);
+	clientTaskHandle = osThreadCreate(osThread(clientTask), NULL);
 
-  /* definition and creation of serverTask */
-  osThreadDef(serverTask, StartServerTask, osPriorityBelowNormal, 0, 256);
-  serverTaskHandle = osThreadCreate(osThread(serverTask), NULL);
+	/* definition and creation of serverTask */
+	osThreadDef(serverTask, StartServerTask, osPriorityBelowNormal, 0, 256);
+	serverTaskHandle = osThreadCreate(osThread(serverTask), NULL);
 
-  /* definition and creation of heartBeatTask */
-  osThreadDef(heartBeatTask, StartHeartBeatTask, osPriorityBelowNormal, 0, 256);
-  heartBeatTaskHandle = osThreadCreate(osThread(heartBeatTask), NULL);
+	/* definition and creation of heartBeatTask */
+	osThreadDef(heartBeatTask, StartHeartBeatTask, osPriorityBelowNormal, 0, 256);
+	heartBeatTaskHandle = osThreadCreate(osThread(heartBeatTask), NULL);
 
-  /* definition and creation of AcquisitionTask */
-  osThreadDef(AcquisitionTask, StartAcquisitionTask, osPriorityBelowNormal, 0, 256);
-  AcquisitionTaskHandle = osThreadCreate(osThread(AcquisitionTask), NULL);
+	/* definition and creation of AcquisitionTask */
+	osThreadDef(AcquisitionTask, StartAcquisitionTask, osPriorityBelowNormal, 0, 256);
+	AcquisitionTaskHandle = osThreadCreate(osThread(AcquisitionTask), NULL);
 
-  /* definition and creation of masterTask */
-  osThreadDef(masterTask, StartmasterTask, osPriorityBelowNormal, 0, 256);
-  masterTaskHandle = osThreadCreate(osThread(masterTask), NULL);
+	/* definition and creation of masterTask */
+	osThreadDef(masterTask, StartmasterTask, osPriorityBelowNormal, 0, 256);
+	masterTaskHandle = osThreadCreate(osThread(masterTask), NULL);
 
-  /* definition and creation of BroadcastSendTa */
-  osThreadDef(BroadcastSendTa, StartBroadcastSendTask, osPriorityBelowNormal, 0, 256);
-  BroadcastSendTaHandle = osThreadCreate(osThread(BroadcastSendTa), NULL);
+	/* definition and creation of BroadcastSendTa */
+	osThreadDef(BroadcastSendTa, StartBroadcastSendTask, osPriorityBelowNormal, 0, 256);
+	BroadcastSendTaHandle = osThreadCreate(osThread(BroadcastSendTa), NULL);
 
-  /* definition and creation of BroadcastReadTa */
-  osThreadDef(BroadcastReadTa, StartBroadcastReadTask, osPriorityBelowNormal, 0, 256);
-  BroadcastReadTaHandle = osThreadCreate(osThread(BroadcastReadTa), NULL);
+	/* definition and creation of BroadcastReadTa */
+	osThreadDef(BroadcastReadTa, StartBroadcastReadTask, osPriorityBelowNormal, 0, 256);
+	BroadcastReadTaHandle = osThreadCreate(osThread(BroadcastReadTa), NULL);
 
-  /* definition and creation of GatekeeperFRAM */
-  osThreadDef(GatekeeperFRAM, StartGatekeeperFRAM, osPriorityBelowNormal, 0, 256);
-  GatekeeperFRAMHandle = osThreadCreate(osThread(GatekeeperFRAM), NULL);
+	/* definition and creation of GatekeeperFRAM */
+	osThreadDef(GatekeeperFRAM, StartGatekeeperFRAM, osPriorityBelowNormal, 0, 256);
+	GatekeeperFRAMHandle = osThreadCreate(osThread(GatekeeperFRAM), NULL);
 
-  /* definition and creation of GT_FRAM */
-  osThreadDef(GT_FRAM, StartGT_FRAM, osPriorityIdle, 0, 128);
-  GT_FRAMHandle = osThreadCreate(osThread(GT_FRAM), NULL);
-
-  /* USER CODE BEGIN RTOS_THREADS */
+	/* USER CODE BEGIN RTOS_THREADS */
 	/* add threads, ... */
-  /* USER CODE END RTOS_THREADS */
+	/* USER CODE END RTOS_THREADS */
 
-  /* Start scheduler */
-  osKernelStart();
+	/* Start scheduler */
+	osKernelStart();
 
-  /* We should never get here as control is now taken by the scheduler */
-  /* Infinite loop */
-  /* USER CODE BEGIN WHILE */
+	/* We should never get here as control is now taken by the scheduler */
+	/* Infinite loop */
+	/* USER CODE BEGIN WHILE */
 	while (1) {
-    /* USER CODE END WHILE */
+		/* USER CODE END WHILE */
 
-    /* USER CODE BEGIN 3 */
+		/* USER CODE BEGIN 3 */
 	}
-  /* USER CODE END 3 */
+	/* USER CODE END 3 */
 }
 
 /**
-  * @brief System Clock Configuration
-  * @retval None
-  */
-void SystemClock_Config(void)
-{
-  RCC_OscInitTypeDef RCC_OscInitStruct = {0};
-  RCC_ClkInitTypeDef RCC_ClkInitStruct = {0};
+ * @brief System Clock Configuration
+ * @retval None
+ */
+void SystemClock_Config(void) {
+	RCC_OscInitTypeDef RCC_OscInitStruct = { 0 };
+	RCC_ClkInitTypeDef RCC_ClkInitStruct = { 0 };
 
-  /** Configure LSE Drive Capability
-  */
-  HAL_PWR_EnableBkUpAccess();
+	/** Configure LSE Drive Capability
+	 */
+	HAL_PWR_EnableBkUpAccess();
 
-  /** Configure the main internal regulator output voltage
-  */
-  __HAL_RCC_PWR_CLK_ENABLE();
-  __HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE3);
+	/** Configure the main internal regulator output voltage
+	 */
+	__HAL_RCC_PWR_CLK_ENABLE();
+	__HAL_PWR_VOLTAGESCALING_CONFIG(PWR_REGULATOR_VOLTAGE_SCALE3);
 
-  /** Initializes the RCC Oscillators according to the specified parameters
-  * in the RCC_OscInitTypeDef structure.
-  */
-  RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_LSI|RCC_OSCILLATORTYPE_HSE;
-  RCC_OscInitStruct.HSEState = RCC_HSE_BYPASS;
-  RCC_OscInitStruct.LSIState = RCC_LSI_ON;
-  RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
-  RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
-  RCC_OscInitStruct.PLL.PLLM = 4;
-  RCC_OscInitStruct.PLL.PLLN = 96;
-  RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
-  RCC_OscInitStruct.PLL.PLLQ = 4;
-  RCC_OscInitStruct.PLL.PLLR = 2;
-  if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK)
-  {
-    Error_Handler();
-  }
+	/** Initializes the RCC Oscillators according to the specified parameters
+	 * in the RCC_OscInitTypeDef structure.
+	 */
+	RCC_OscInitStruct.OscillatorType = RCC_OSCILLATORTYPE_LSI | RCC_OSCILLATORTYPE_HSE;
+	RCC_OscInitStruct.HSEState = RCC_HSE_BYPASS;
+	RCC_OscInitStruct.LSIState = RCC_LSI_ON;
+	RCC_OscInitStruct.PLL.PLLState = RCC_PLL_ON;
+	RCC_OscInitStruct.PLL.PLLSource = RCC_PLLSOURCE_HSE;
+	RCC_OscInitStruct.PLL.PLLM = 4;
+	RCC_OscInitStruct.PLL.PLLN = 96;
+	RCC_OscInitStruct.PLL.PLLP = RCC_PLLP_DIV2;
+	RCC_OscInitStruct.PLL.PLLQ = 4;
+	RCC_OscInitStruct.PLL.PLLR = 2;
+	if (HAL_RCC_OscConfig(&RCC_OscInitStruct) != HAL_OK) {
+		Error_Handler();
+	}
 
-  /** Activate the Over-Drive mode
-  */
-  if (HAL_PWREx_EnableOverDrive() != HAL_OK)
-  {
-    Error_Handler();
-  }
+	/** Activate the Over-Drive mode
+	 */
+	if (HAL_PWREx_EnableOverDrive() != HAL_OK) {
+		Error_Handler();
+	}
 
-  /** Initializes the CPU, AHB and APB buses clocks
-  */
-  RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK|RCC_CLOCKTYPE_SYSCLK
-                              |RCC_CLOCKTYPE_PCLK1|RCC_CLOCKTYPE_PCLK2;
-  RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
-  RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
-  RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
-  RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
+	/** Initializes the CPU, AHB and APB buses clocks
+	 */
+	RCC_ClkInitStruct.ClockType = RCC_CLOCKTYPE_HCLK | RCC_CLOCKTYPE_SYSCLK | RCC_CLOCKTYPE_PCLK1 | RCC_CLOCKTYPE_PCLK2;
+	RCC_ClkInitStruct.SYSCLKSource = RCC_SYSCLKSOURCE_PLLCLK;
+	RCC_ClkInitStruct.AHBCLKDivider = RCC_SYSCLK_DIV1;
+	RCC_ClkInitStruct.APB1CLKDivider = RCC_HCLK_DIV2;
+	RCC_ClkInitStruct.APB2CLKDivider = RCC_HCLK_DIV1;
 
-  if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_3) != HAL_OK)
-  {
-    Error_Handler();
-  }
+	if (HAL_RCC_ClockConfig(&RCC_ClkInitStruct, FLASH_LATENCY_3) != HAL_OK) {
+		Error_Handler();
+	}
 }
 
 /**
-  * @brief ADC1 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_ADC1_Init(void)
-{
+ * @brief ADC1 Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_ADC1_Init(void) {
 
-  /* USER CODE BEGIN ADC1_Init 0 */
+	/* USER CODE BEGIN ADC1_Init 0 */
 
-  /* USER CODE END ADC1_Init 0 */
+	/* USER CODE END ADC1_Init 0 */
 
-  ADC_ChannelConfTypeDef sConfig = {0};
+	ADC_ChannelConfTypeDef sConfig = { 0 };
 
-  /* USER CODE BEGIN ADC1_Init 1 */
+	/* USER CODE BEGIN ADC1_Init 1 */
 
-  /* USER CODE END ADC1_Init 1 */
+	/* USER CODE END ADC1_Init 1 */
 
-  /** Configure the global features of the ADC (Clock, Resolution, Data Alignment and number of conversion)
-  */
-  hadc1.Instance = ADC1;
-  hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
-  hadc1.Init.Resolution = ADC_RESOLUTION_12B;
-  hadc1.Init.ScanConvMode = ADC_SCAN_ENABLE;
-  hadc1.Init.ContinuousConvMode = DISABLE;
-  hadc1.Init.DiscontinuousConvMode = DISABLE;
-  hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_RISING;
-  hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T2_TRGO;
-  hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
-  hadc1.Init.NbrOfConversion = 3;
-  hadc1.Init.DMAContinuousRequests = ENABLE;
-  hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;
-  if (HAL_ADC_Init(&hadc1) != HAL_OK)
-  {
-    Error_Handler();
-  }
+	/** Configure the global features of the ADC (Clock, Resolution, Data Alignment and number of conversion)
+	 */
+	hadc1.Instance = ADC1;
+	hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
+	hadc1.Init.Resolution = ADC_RESOLUTION_12B;
+	hadc1.Init.ScanConvMode = ADC_SCAN_ENABLE;
+	hadc1.Init.ContinuousConvMode = DISABLE;
+	hadc1.Init.DiscontinuousConvMode = DISABLE;
+	hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_RISING;
+	hadc1.Init.ExternalTrigConv = ADC_EXTERNALTRIGCONV_T2_TRGO;
+	hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
+	hadc1.Init.NbrOfConversion = 3;
+	hadc1.Init.DMAContinuousRequests = ENABLE;
+	hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;
+	if (HAL_ADC_Init(&hadc1) != HAL_OK) {
+		Error_Handler();
+	}
 
-  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
-  */
-  sConfig.Channel = ADC_CHANNEL_5;
-  sConfig.Rank = ADC_REGULAR_RANK_1;
-  sConfig.SamplingTime = ADC_SAMPLETIME_3CYCLES;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
+	/** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+	 */
+	sConfig.Channel = ADC_CHANNEL_5;
+	sConfig.Rank = ADC_REGULAR_RANK_1;
+	sConfig.SamplingTime = ADC_SAMPLETIME_3CYCLES;
+	if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) {
+		Error_Handler();
+	}
 
-  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
-  */
-  sConfig.Channel = ADC_CHANNEL_6;
-  sConfig.Rank = ADC_REGULAR_RANK_2;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
+	/** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+	 */
+	sConfig.Channel = ADC_CHANNEL_6;
+	sConfig.Rank = ADC_REGULAR_RANK_2;
+	if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) {
+		Error_Handler();
+	}
 
-  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
-  */
-  sConfig.Channel = ADC_CHANNEL_4;
-  sConfig.Rank = ADC_REGULAR_RANK_3;
-  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN ADC1_Init 2 */
+	/** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+	 */
+	sConfig.Channel = ADC_CHANNEL_4;
+	sConfig.Rank = ADC_REGULAR_RANK_3;
+	if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK) {
+		Error_Handler();
+	}
+	/* USER CODE BEGIN ADC1_Init 2 */
 
-  /* USER CODE END ADC1_Init 2 */
+	/* USER CODE END ADC1_Init 2 */
 
 }
 
 /**
-  * @brief I2C1 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_I2C1_Init(void)
-{
+ * @brief I2C1 Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_I2C1_Init(void) {
 
-  /* USER CODE BEGIN I2C1_Init 0 */
+	/* USER CODE BEGIN I2C1_Init 0 */
 
-  /* USER CODE END I2C1_Init 0 */
+	/* USER CODE END I2C1_Init 0 */
 
-  /* USER CODE BEGIN I2C1_Init 1 */
+	/* USER CODE BEGIN I2C1_Init 1 */
 
-  /* USER CODE END I2C1_Init 1 */
-  hi2c1.Instance = I2C1;
-  hi2c1.Init.Timing = 0x20303E5D;
-  hi2c1.Init.OwnAddress1 = 0;
-  hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
-  hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
-  hi2c1.Init.OwnAddress2 = 0;
-  hi2c1.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
-  hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
-  hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
-  if (HAL_I2C_Init(&hi2c1) != HAL_OK)
-  {
-    Error_Handler();
-  }
+	/* USER CODE END I2C1_Init 1 */
+	hi2c1.Instance = I2C1;
+	hi2c1.Init.Timing = 0x20303E5D;
+	hi2c1.Init.OwnAddress1 = 0;
+	hi2c1.Init.AddressingMode = I2C_ADDRESSINGMODE_7BIT;
+	hi2c1.Init.DualAddressMode = I2C_DUALADDRESS_DISABLE;
+	hi2c1.Init.OwnAddress2 = 0;
+	hi2c1.Init.OwnAddress2Masks = I2C_OA2_NOMASK;
+	hi2c1.Init.GeneralCallMode = I2C_GENERALCALL_DISABLE;
+	hi2c1.Init.NoStretchMode = I2C_NOSTRETCH_DISABLE;
+	if (HAL_I2C_Init(&hi2c1) != HAL_OK) {
+		Error_Handler();
+	}
 
-  /** Configure Analogue filter
-  */
-  if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK)
-  {
-    Error_Handler();
-  }
+	/** Configure Analogue filter
+	 */
+	if (HAL_I2CEx_ConfigAnalogFilter(&hi2c1, I2C_ANALOGFILTER_ENABLE) != HAL_OK) {
+		Error_Handler();
+	}
 
-  /** Configure Digital filter
-  */
-  if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN I2C1_Init 2 */
+	/** Configure Digital filter
+	 */
+	if (HAL_I2CEx_ConfigDigitalFilter(&hi2c1, 0) != HAL_OK) {
+		Error_Handler();
+	}
+	/* USER CODE BEGIN I2C1_Init 2 */
 
-  /* USER CODE END I2C1_Init 2 */
+	/* USER CODE END I2C1_Init 2 */
 
 }
 
 /**
-  * @brief RTC Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_RTC_Init(void)
-{
+ * @brief RTC Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_RTC_Init(void) {
 
-  /* USER CODE BEGIN RTC_Init 0 */
+	/* USER CODE BEGIN RTC_Init 0 */
 
-  /* USER CODE END RTC_Init 0 */
+	/* USER CODE END RTC_Init 0 */
 
-  /* USER CODE BEGIN RTC_Init 1 */
+	/* USER CODE BEGIN RTC_Init 1 */
 
-  /* USER CODE END RTC_Init 1 */
+	/* USER CODE END RTC_Init 1 */
 
-  /** Initialize RTC Only
-  */
-  hrtc.Instance = RTC;
-  hrtc.Init.HourFormat = RTC_HOURFORMAT_24;
-  hrtc.Init.AsynchPrediv = 127;
-  hrtc.Init.SynchPrediv = 255;
-  hrtc.Init.OutPut = RTC_OUTPUT_DISABLE;
-  hrtc.Init.OutPutPolarity = RTC_OUTPUT_POLARITY_HIGH;
-  hrtc.Init.OutPutType = RTC_OUTPUT_TYPE_OPENDRAIN;
-  if (HAL_RTC_Init(&hrtc) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN RTC_Init 2 */
+	/** Initialize RTC Only
+	 */
+	hrtc.Instance = RTC;
+	hrtc.Init.HourFormat = RTC_HOURFORMAT_24;
+	hrtc.Init.AsynchPrediv = 127;
+	hrtc.Init.SynchPrediv = 255;
+	hrtc.Init.OutPut = RTC_OUTPUT_DISABLE;
+	hrtc.Init.OutPutPolarity = RTC_OUTPUT_POLARITY_HIGH;
+	hrtc.Init.OutPutType = RTC_OUTPUT_TYPE_OPENDRAIN;
+	if (HAL_RTC_Init(&hrtc) != HAL_OK) {
+		Error_Handler();
+	}
+	/* USER CODE BEGIN RTC_Init 2 */
 
-  /* USER CODE END RTC_Init 2 */
+	/* USER CODE END RTC_Init 2 */
 
 }
 
 /**
-  * @brief TIM2 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_TIM2_Init(void)
-{
+ * @brief SPI4 Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_SPI4_Init(void) {
 
-  /* USER CODE BEGIN TIM2_Init 0 */
+	/* USER CODE BEGIN SPI4_Init 0 */
 
-  /* USER CODE END TIM2_Init 0 */
+	/* USER CODE END SPI4_Init 0 */
 
-  TIM_ClockConfigTypeDef sClockSourceConfig = {0};
-  TIM_MasterConfigTypeDef sMasterConfig = {0};
+	/* USER CODE BEGIN SPI4_Init 1 */
 
-  /* USER CODE BEGIN TIM2_Init 1 */
+	/* USER CODE END SPI4_Init 1 */
+	/* SPI4 parameter configuration*/
+	hspi4.Instance = SPI4;
+	hspi4.Init.Mode = SPI_MODE_MASTER;
+	hspi4.Init.Direction = SPI_DIRECTION_2LINES;
+	hspi4.Init.DataSize = SPI_DATASIZE_8BIT;
+	hspi4.Init.CLKPolarity = SPI_POLARITY_LOW;
+	hspi4.Init.CLKPhase = SPI_PHASE_1EDGE;
+	hspi4.Init.NSS = SPI_NSS_SOFT;
+	hspi4.Init.BaudRatePrescaler = SPI_BAUDRATEPRESCALER_2;
+	hspi4.Init.FirstBit = SPI_FIRSTBIT_MSB;
+	hspi4.Init.TIMode = SPI_TIMODE_DISABLE;
+	hspi4.Init.CRCCalculation = SPI_CRCCALCULATION_DISABLE;
+	hspi4.Init.CRCPolynomial = 7;
+	hspi4.Init.CRCLength = SPI_CRC_LENGTH_DATASIZE;
+	hspi4.Init.NSSPMode = SPI_NSS_PULSE_ENABLE;
+	if (HAL_SPI_Init(&hspi4) != HAL_OK) {
+		Error_Handler();
+	}
+	/* USER CODE BEGIN SPI4_Init 2 */
 
-  /* USER CODE END TIM2_Init 1 */
-  htim2.Instance = TIM2;
-  htim2.Init.Prescaler = 0;
-  htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
-  htim2.Init.Period = 9600000-1;
-  htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
-  htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
-  if (HAL_TIM_Base_Init(&htim2) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
-  if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  sMasterConfig.MasterOutputTrigger = TIM_TRGO_UPDATE;
-  sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
-  if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN TIM2_Init 2 */
-
-  /* USER CODE END TIM2_Init 2 */
+	/* USER CODE END SPI4_Init 2 */
 
 }
 
 /**
-  * @brief USART3 Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_USART3_UART_Init(void)
-{
+ * @brief TIM2 Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_TIM2_Init(void) {
 
-  /* USER CODE BEGIN USART3_Init 0 */
+	/* USER CODE BEGIN TIM2_Init 0 */
 
-  /* USER CODE END USART3_Init 0 */
+	/* USER CODE END TIM2_Init 0 */
 
-  /* USER CODE BEGIN USART3_Init 1 */
+	TIM_ClockConfigTypeDef sClockSourceConfig = { 0 };
+	TIM_MasterConfigTypeDef sMasterConfig = { 0 };
 
-  /* USER CODE END USART3_Init 1 */
-  huart3.Instance = USART3;
-  huart3.Init.BaudRate = 115200;
-  huart3.Init.WordLength = UART_WORDLENGTH_8B;
-  huart3.Init.StopBits = UART_STOPBITS_1;
-  huart3.Init.Parity = UART_PARITY_NONE;
-  huart3.Init.Mode = UART_MODE_TX_RX;
-  huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
-  huart3.Init.OverSampling = UART_OVERSAMPLING_16;
-  huart3.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
-  huart3.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
-  if (HAL_UART_Init(&huart3) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN USART3_Init 2 */
+	/* USER CODE BEGIN TIM2_Init 1 */
 
-  /* USER CODE END USART3_Init 2 */
+	/* USER CODE END TIM2_Init 1 */
+	htim2.Instance = TIM2;
+	htim2.Init.Prescaler = 0;
+	htim2.Init.CounterMode = TIM_COUNTERMODE_UP;
+	htim2.Init.Period = 9600000 - 1;
+	htim2.Init.ClockDivision = TIM_CLOCKDIVISION_DIV1;
+	htim2.Init.AutoReloadPreload = TIM_AUTORELOAD_PRELOAD_DISABLE;
+	if (HAL_TIM_Base_Init(&htim2) != HAL_OK) {
+		Error_Handler();
+	}
+	sClockSourceConfig.ClockSource = TIM_CLOCKSOURCE_INTERNAL;
+	if (HAL_TIM_ConfigClockSource(&htim2, &sClockSourceConfig) != HAL_OK) {
+		Error_Handler();
+	}
+	sMasterConfig.MasterOutputTrigger = TIM_TRGO_UPDATE;
+	sMasterConfig.MasterSlaveMode = TIM_MASTERSLAVEMODE_DISABLE;
+	if (HAL_TIMEx_MasterConfigSynchronization(&htim2, &sMasterConfig) != HAL_OK) {
+		Error_Handler();
+	}
+	/* USER CODE BEGIN TIM2_Init 2 */
 
-}
-
-/**
-  * @brief USB_OTG_FS Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_USB_OTG_FS_PCD_Init(void)
-{
-
-  /* USER CODE BEGIN USB_OTG_FS_Init 0 */
-
-  /* USER CODE END USB_OTG_FS_Init 0 */
-
-  /* USER CODE BEGIN USB_OTG_FS_Init 1 */
-
-  /* USER CODE END USB_OTG_FS_Init 1 */
-  hpcd_USB_OTG_FS.Instance = USB_OTG_FS;
-  hpcd_USB_OTG_FS.Init.dev_endpoints = 6;
-  hpcd_USB_OTG_FS.Init.speed = PCD_SPEED_FULL;
-  hpcd_USB_OTG_FS.Init.dma_enable = DISABLE;
-  hpcd_USB_OTG_FS.Init.phy_itface = PCD_PHY_EMBEDDED;
-  hpcd_USB_OTG_FS.Init.Sof_enable = ENABLE;
-  hpcd_USB_OTG_FS.Init.low_power_enable = DISABLE;
-  hpcd_USB_OTG_FS.Init.lpm_enable = DISABLE;
-  hpcd_USB_OTG_FS.Init.vbus_sensing_enable = ENABLE;
-  hpcd_USB_OTG_FS.Init.use_dedicated_ep1 = DISABLE;
-  if (HAL_PCD_Init(&hpcd_USB_OTG_FS) != HAL_OK)
-  {
-    Error_Handler();
-  }
-  /* USER CODE BEGIN USB_OTG_FS_Init 2 */
-
-  /* USER CODE END USB_OTG_FS_Init 2 */
+	/* USER CODE END TIM2_Init 2 */
 
 }
 
 /**
-  * Enable DMA controller clock
-  */
-static void MX_DMA_Init(void)
-{
+ * @brief USART3 Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_USART3_UART_Init(void) {
 
-  /* DMA controller clock enable */
-  __HAL_RCC_DMA2_CLK_ENABLE();
+	/* USER CODE BEGIN USART3_Init 0 */
 
-  /* DMA interrupt init */
-  /* DMA2_Stream0_IRQn interrupt configuration */
-  HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 5, 0);
-  HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
+	/* USER CODE END USART3_Init 0 */
+
+	/* USER CODE BEGIN USART3_Init 1 */
+
+	/* USER CODE END USART3_Init 1 */
+	huart3.Instance = USART3;
+	huart3.Init.BaudRate = 115200;
+	huart3.Init.WordLength = UART_WORDLENGTH_8B;
+	huart3.Init.StopBits = UART_STOPBITS_1;
+	huart3.Init.Parity = UART_PARITY_NONE;
+	huart3.Init.Mode = UART_MODE_TX_RX;
+	huart3.Init.HwFlowCtl = UART_HWCONTROL_NONE;
+	huart3.Init.OverSampling = UART_OVERSAMPLING_16;
+	huart3.Init.OneBitSampling = UART_ONE_BIT_SAMPLE_DISABLE;
+	huart3.AdvancedInit.AdvFeatureInit = UART_ADVFEATURE_NO_INIT;
+	if (HAL_UART_Init(&huart3) != HAL_OK) {
+		Error_Handler();
+	}
+	/* USER CODE BEGIN USART3_Init 2 */
+
+	/* USER CODE END USART3_Init 2 */
 
 }
 
 /**
-  * @brief GPIO Initialization Function
-  * @param None
-  * @retval None
-  */
-static void MX_GPIO_Init(void)
-{
-  GPIO_InitTypeDef GPIO_InitStruct = {0};
-/* USER CODE BEGIN MX_GPIO_Init_1 */
-/* USER CODE END MX_GPIO_Init_1 */
+ * @brief USB_OTG_FS Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_USB_OTG_FS_PCD_Init(void) {
 
-  /* GPIO Ports Clock Enable */
-  __HAL_RCC_GPIOC_CLK_ENABLE();
-  __HAL_RCC_GPIOH_CLK_ENABLE();
-  __HAL_RCC_GPIOA_CLK_ENABLE();
-  __HAL_RCC_GPIOB_CLK_ENABLE();
-  __HAL_RCC_GPIOD_CLK_ENABLE();
-  __HAL_RCC_GPIOG_CLK_ENABLE();
+	/* USER CODE BEGIN USB_OTG_FS_Init 0 */
 
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(GPIOB, LD1_Pin|LD3_Pin|LD2_Pin, GPIO_PIN_RESET);
+	/* USER CODE END USB_OTG_FS_Init 0 */
 
-  /*Configure GPIO pin Output Level */
-  HAL_GPIO_WritePin(USB_PowerSwitchOn_GPIO_Port, USB_PowerSwitchOn_Pin, GPIO_PIN_RESET);
+	/* USER CODE BEGIN USB_OTG_FS_Init 1 */
 
-  /*Configure GPIO pin : USER_Btn_Pin */
-  GPIO_InitStruct.Pin = USER_Btn_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(USER_Btn_GPIO_Port, &GPIO_InitStruct);
+	/* USER CODE END USB_OTG_FS_Init 1 */
+	hpcd_USB_OTG_FS.Instance = USB_OTG_FS;
+	hpcd_USB_OTG_FS.Init.dev_endpoints = 6;
+	hpcd_USB_OTG_FS.Init.speed = PCD_SPEED_FULL;
+	hpcd_USB_OTG_FS.Init.dma_enable = DISABLE;
+	hpcd_USB_OTG_FS.Init.phy_itface = PCD_PHY_EMBEDDED;
+	hpcd_USB_OTG_FS.Init.Sof_enable = ENABLE;
+	hpcd_USB_OTG_FS.Init.low_power_enable = DISABLE;
+	hpcd_USB_OTG_FS.Init.lpm_enable = DISABLE;
+	hpcd_USB_OTG_FS.Init.vbus_sensing_enable = ENABLE;
+	hpcd_USB_OTG_FS.Init.use_dedicated_ep1 = DISABLE;
+	if (HAL_PCD_Init(&hpcd_USB_OTG_FS) != HAL_OK) {
+		Error_Handler();
+	}
+	/* USER CODE BEGIN USB_OTG_FS_Init 2 */
 
-  /*Configure GPIO pins : LD1_Pin LD3_Pin LD2_Pin */
-  GPIO_InitStruct.Pin = LD1_Pin|LD3_Pin|LD2_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+	/* USER CODE END USB_OTG_FS_Init 2 */
 
-  /*Configure GPIO pin : USB_PowerSwitchOn_Pin */
-  GPIO_InitStruct.Pin = USB_PowerSwitchOn_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
-  HAL_GPIO_Init(USB_PowerSwitchOn_GPIO_Port, &GPIO_InitStruct);
+}
 
-  /*Configure GPIO pin : USB_OverCurrent_Pin */
-  GPIO_InitStruct.Pin = USB_OverCurrent_Pin;
-  GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
-  GPIO_InitStruct.Pull = GPIO_NOPULL;
-  HAL_GPIO_Init(USB_OverCurrent_GPIO_Port, &GPIO_InitStruct);
+/**
+ * Enable DMA controller clock
+ */
+static void MX_DMA_Init(void) {
 
-  /* EXTI interrupt init*/
-  HAL_NVIC_SetPriority(EXTI15_10_IRQn, 5, 0);
-  HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
+	/* DMA controller clock enable */
+	__HAL_RCC_DMA2_CLK_ENABLE();
 
-/* USER CODE BEGIN MX_GPIO_Init_2 */
-/* USER CODE END MX_GPIO_Init_2 */
+	/* DMA interrupt init */
+	/* DMA2_Stream0_IRQn interrupt configuration */
+	HAL_NVIC_SetPriority(DMA2_Stream0_IRQn, 5, 0);
+	HAL_NVIC_EnableIRQ(DMA2_Stream0_IRQn);
+
+}
+
+/**
+ * @brief GPIO Initialization Function
+ * @param None
+ * @retval None
+ */
+static void MX_GPIO_Init(void) {
+	GPIO_InitTypeDef GPIO_InitStruct = { 0 };
+	/* USER CODE BEGIN MX_GPIO_Init_1 */
+	/* USER CODE END MX_GPIO_Init_1 */
+
+	/* GPIO Ports Clock Enable */
+	__HAL_RCC_GPIOE_CLK_ENABLE();
+	__HAL_RCC_GPIOC_CLK_ENABLE();
+	__HAL_RCC_GPIOH_CLK_ENABLE();
+	__HAL_RCC_GPIOA_CLK_ENABLE();
+	__HAL_RCC_GPIOB_CLK_ENABLE();
+	__HAL_RCC_GPIOD_CLK_ENABLE();
+	__HAL_RCC_GPIOG_CLK_ENABLE();
+
+	/*Configure GPIO pin Output Level */
+	HAL_GPIO_WritePin(GPIOB, LD1_Pin | LD3_Pin | LD2_Pin, GPIO_PIN_RESET);
+
+	/*Configure GPIO pin Output Level */
+	HAL_GPIO_WritePin(USB_PowerSwitchOn_GPIO_Port, USB_PowerSwitchOn_Pin, GPIO_PIN_RESET);
+
+	/*Configure GPIO pin Output Level */
+	HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
+
+	/*Configure GPIO pin : USER_Btn_Pin */
+	GPIO_InitStruct.Pin = USER_Btn_Pin;
+	GPIO_InitStruct.Mode = GPIO_MODE_IT_RISING;
+	GPIO_InitStruct.Pull = GPIO_NOPULL;
+	HAL_GPIO_Init(USER_Btn_GPIO_Port, &GPIO_InitStruct);
+
+	/*Configure GPIO pins : LD1_Pin LD3_Pin LD2_Pin */
+	GPIO_InitStruct.Pin = LD1_Pin | LD3_Pin | LD2_Pin;
+	GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+	GPIO_InitStruct.Pull = GPIO_NOPULL;
+	GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+	HAL_GPIO_Init(GPIOB, &GPIO_InitStruct);
+
+	/*Configure GPIO pin : USB_PowerSwitchOn_Pin */
+	GPIO_InitStruct.Pin = USB_PowerSwitchOn_Pin;
+	GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+	GPIO_InitStruct.Pull = GPIO_NOPULL;
+	GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+	HAL_GPIO_Init(USB_PowerSwitchOn_GPIO_Port, &GPIO_InitStruct);
+
+	/*Configure GPIO pin : USB_OverCurrent_Pin */
+	GPIO_InitStruct.Pin = USB_OverCurrent_Pin;
+	GPIO_InitStruct.Mode = GPIO_MODE_INPUT;
+	GPIO_InitStruct.Pull = GPIO_NOPULL;
+	HAL_GPIO_Init(USB_OverCurrent_GPIO_Port, &GPIO_InitStruct);
+
+	/*Configure GPIO pin : FRAM_NCS_Pin */
+	GPIO_InitStruct.Pin = FRAM_NCS_Pin;
+	GPIO_InitStruct.Mode = GPIO_MODE_OUTPUT_PP;
+	GPIO_InitStruct.Pull = GPIO_NOPULL;
+	GPIO_InitStruct.Speed = GPIO_SPEED_FREQ_LOW;
+	HAL_GPIO_Init(FRAM_NCS_GPIO_Port, &GPIO_InitStruct);
+
+	/* EXTI interrupt init*/
+	HAL_NVIC_SetPriority(EXTI15_10_IRQn, 5, 0);
+	HAL_NVIC_EnableIRQ(EXTI15_10_IRQn);
+
+	/* USER CODE BEGIN MX_GPIO_Init_2 */
+	/* USER CODE END MX_GPIO_Init_2 */
 }
 
 /* USER CODE BEGIN 4 */
-uint32_t Determine_addr(uint8_t id, uint8_t data_name)
-{
+uint32_t get_FRAM_addr(uint8_t id, uint8_t axis) {
 	uint32_t addr;
-	if (id == self)
-	{
-		addr = data_name * number_struc * 10 * Length_Axis_acc_data_t; //number_struct*10 car self
+	if (id == SELF_ID) {
+		addr = axis * SELF_MAX_VALUES_COUNT * AXIS_DATA_STRUCT_LEN; //number_struct*10 car self
 		// si x -> 0
 		// si y -> 1 * 1 * 10 structure * 10octets
 		// si z -> 2 * 1 * 10 structure * 10octets
 		return addr;
-	}
-	else
-	{
-		addr = 3 * number_struc * 10 * Length_Axis_acc_data_t + // du à la structure de self
-		id * Length_Global_acc_data_t * number_struc * 3 ; // du à la structure des précédents id
+	} else {
+		addr = 3 * SELF_MAX_VALUES_COUNT * AXIS_DATA_STRUCT_LEN + // du à la structure de self
+				id * GLOBAL_DATA_STRUCT_LEN * NODE_MAX_VALUES_COUNT; // du à la structure des précédents id
 		return addr;
 	}
 }
 
-
-float Transform_g(uint16_t tension)
-{
-	return (tension - G0)/ step_g;
+float mV_to_g(uint16_t tension) {
+	return (float)tension / SENSIVITY_ACC;
 }
 
+//float mV_to_g(uint16_t tension) {
+//	return (tension - MV_0G) / SENSIVITY_ACC;
+//}
 
+bool Detection() {
+	uint8_t node_detection_counter = 0;
+	uint8_t valid_node_counter = 0;
 
-uint8_t Detection()
-{
-	uint8_t number_detection = 0;
-	uint8_t number_id_max = 0;
-	if (lasts_self_max_values[lasts_self_max_value_index].RMS > G_threshold_max || lasts_self_max_values[lasts_self_max_value_index].RMS < G_threshold_min )
-	{
-		number_detection ++;
+	float self_max_RMS_g = mV_to_g(lasts_self_max_values[lasts_self_max_value_index].RMS);
+//	log_message("Self max mV value : %" PRIu16, lasts_self_max_values[lasts_self_max_value_index].RMS);
+//	log_message("Self max g value : %.2f", self_max_RMS_g);
+
+	if (self_max_RMS_g > G_THRESHOLD_MAX || self_max_RMS_g < G_THRESHOLD_MIN) {
+//		log_message("SELF TOO HIGH");
+		node_detection_counter++;
 		uint32_t epoch_self = lasts_self_max_values[lasts_self_max_value_index].epoch;
-		for (int8_t number_id = 0; number_id < ID_COUNT ; number_id ++)
-		{
-			if (lasts_node_max_values[number_id].epoch >  epoch_self - 80)
-			{
-				number_id_max ++;
-				if (Transform_g(lasts_node_max_values[number_id].rms) > G_threshold || Transform_g(lasts_node_max_values[number_id].rms) < G_threshold )
-					number_detection ++;
+
+		for (int8_t i = 0; i < ID_COUNT; i++) {
+			if (lasts_node_max_values[i][0].epoch > epoch_self - 80) {
+				valid_node_counter++;
+				float node_max_RMS_g = mV_to_g(lasts_node_max_values[i][0].RMS);
+//				log_message("Node : %u max g value : %.2f", i, node_max_RMS_g);
+				if (node_max_RMS_g > G_THRESHOLD_MAX || node_max_RMS_g < G_THRESHOLD_MIN) {
+					node_detection_counter++;
+					log_message("ID : %u TOO HIGH", i);
+				}
+			} else {
+//				log_message("Node : %u epoch dismatch", i);
+//				log_message("Node : %" PRIu32 "Self : %" PRIu32, lasts_node_max_values[i][0].epoch, epoch_self);
 			}
 		}
 	}
-	if (number_detection > number_id_max*Number_id_detection)
-	{
-		return 1; //détection
-	}
-	else
-	{
-		return 0;
+	log_message("Total Node : %u , Alarm node : %u (Self included)", valid_node_counter + 1, node_detection_counter);
+//	log_message("Alarm value needed : %.2f", fmaxf((float) valid_node_counter * ALARM_RATIO, (float) 1.0));
+	if (node_detection_counter > fmaxf((float) valid_node_counter * ALARM_RATIO, (float) 1.0)) {
+		return true; //détection
+	} else {
+		return false;
 	}
 }
-
 
 uint8_t bcd_to_dec(uint8_t val) {
 	return ((val >> 4) * 10) + (val & 0x0F);
@@ -877,40 +920,27 @@ void Send_message(char *message) {
 void format_presence_json(char *buffer, uint8_t buffer_size) {
 	char *test = "test timestamp";
 
-	snprintf(buffer, buffer_size,
-			"{\"type\": \"presence\",\"id\": \"nucleo-0%u\",\"ip\": \"%s\",\"timestamp\": \"%s\"}",
-			ID, ip4addr_ntoa(&gnetif.ip_addr), test);
-}
-
-void format_data_json(char *buffer, size_t buffer_size, const Axis_acc_data_t *data) {
-//	const char *status_str;
-//	if (data->status <= STATUS_ALERTE) {
-//		status_str = STATUS_STRINGS[data->status];
-//	} else {
-//		status_str = "inconnu";
-//	}
-
-	char *test = "STATUS";
-
-	snprintf(buffer, buffer_size,
-			"{\"type\": \"data\",\"id\": \"nucleo-0%u\",\"timestamp\": \"%s\","
-					"\"acceleration\": {\"x\": %d,\"y\": %d,\"z\": %d},\"status\": \"%s\"}",
-			ID, data->epoch, data->x, data->y, data->z, test);
+	snprintf(buffer, buffer_size, "{\"type\": \"presence\",\"id\": \"nucleo-0%u\",\"ip\": \"%s\",\"timestamp\": \"%s\"}",
+	ID, ip4addr_ntoa(&gnetif.ip_addr), test);
 }
 
 static bool json_get_string(const char *json, const char *key, char *dest, size_t max_len) {
 	char *pos = strstr(json, key);
-	if (!pos) return false;
+	if (!pos)
+		return false;
 
 	pos = strchr(pos + strlen(key), ':');
-	if (!pos) return false;
+	if (!pos)
+		return false;
 
 	pos = strchr(pos + 1, '"');
-	if (!pos) return false;
+	if (!pos)
+		return false;
 	pos++; // Début de la valeur
 
 	char *end = strchr(pos, '"');
-	if (!end) return false;
+	if (!end)
+		return false;
 
 	size_t len = end - pos;
 	if (len >= max_len)
@@ -923,10 +953,12 @@ static bool json_get_string(const char *json, const char *key, char *dest, size_
 
 static bool json_get_uint16(const char *json, const char *key, uint16_t *out_val) {
 	char *pos = strstr(json, key); // ptr of index of first occurrence of string
-	if (!pos) return false;
+	if (!pos)
+		return false;
 
 	pos = strchr(pos + strlen(key), ':'); // ptr of index of first occurrence of character
-	if (!pos) return false;
+	if (!pos)
+		return false;
 	pos++; // next character
 
 	*out_val = (uint16_t) strtol(pos, NULL, 10); // str to long int, ignore all spaces
@@ -935,66 +967,80 @@ static bool json_get_uint16(const char *json, const char *key, uint16_t *out_val
 
 static bool json_get_id(const char *json, uint8_t *out_val) {
 	char *pos = strchr(json, '-'); // ptr of index of first occurrence of character
-	if (!pos) return false;
+	if (!pos)
+		return false;
 	pos++; // next character
 
 	*out_val = (uint8_t) strtol(pos, NULL, 10); // str to long int, ignore all spaces, base 10
 	return true;
 }
 
-bool process_data_message(const char *rx_buffer, const uint8_t buf_len) {
+bool process_data_message(const char *rx_buffer, const uint8_t buf_len, Global_acc_data_t *node_acc_data, uint8_t *id) {
 	char id_char[10];
-	uint8_t id;
+//	uint8_t id;
 	char timestamp[24];
 	uint16_t RMS;
 
-	if (! json_get_string(rx_buffer, "id", id_char, sizeof(id_char))) {
+	if (!json_get_string(rx_buffer, "id", id_char, sizeof(id_char))) {
 		return false;
 	}
-	if (! json_get_id(id_char, &id)) {
+	if (!json_get_id(id_char, id)) {
 		return false;
 	}
-	if (! json_get_string(rx_buffer, "timestamp", timestamp, sizeof(timestamp))) {
+	if (!json_get_string(rx_buffer, "timestamp", timestamp, sizeof(timestamp))) {
 		return false;
 	}
-	if (! json_get_uint16(rx_buffer, "Norme RMS", &RMS)) {
+	if (!json_get_uint16(rx_buffer, "Norme RMS", &RMS)) {
 		return false;
 	}
 
-	snprintf(rx_buffer, buf_len,
-				"{\"type\": \"data\",\"id\": \"nucleo-%02u\",\"timestamp\": \"%s\","
-						"\"acceleration\": {\"Norme RMS\": %d},\"status\": \"normal\"}",
-				id, timestamp, RMS);
+	node_acc_data->RMS = RMS;
+	node_acc_data->epoch = epoch;
+
+	snprintf(rx_buffer, buf_len, "{\"type\": \"data\",\"id\": \"nucleo-%02u\",\"timestamp\": \"%s\","
+			"\"acceleration\": {\"Norme RMS\": %d},\"status\": \"normal\"}", *id, timestamp, RMS);
 	log_message(rx_buffer);
 }
 
-bool process_presence_message(const char *rx_buffer, const uint8_t buf_len) {
+bool process_presence_message(const char *rx_buffer, const uint8_t buf_len, const ip_addr_t *sender_ip) {
 	char id_char[10];
 	uint8_t id;
 	char ip_char[20];
 	char timestamp[24];
 
-	if (! json_get_string(rx_buffer, "id", id_char, sizeof(id_char))) {
+	if (!json_get_string(rx_buffer, "id", id_char, sizeof(id_char))) {
 		log_message("BROAD : msg process error : id char");
 		return false;
 	}
-	if (! json_get_id(id_char, &id)) {
+	if (!json_get_id(id_char, &id)) {
 		log_message("BROAD : msg process error : id num");
 		return false;
 	}
-	if (! json_get_string(rx_buffer, "ip", ip_char, sizeof(ip_char))) {
+	if (id >= ID_COUNT) {
+		log_message("BROAD : Invalid ID %u", id);
+		return false;
+	}
+	if (!json_get_string(rx_buffer, "ip", ip_char, sizeof(ip_char))) {
 		log_message("BROAD : msg process error : ip char");
 		return false;
 	}
-	if (! json_get_string(rx_buffer, "timestamp", timestamp, sizeof(timestamp))) {
+	if (!json_get_string(rx_buffer, "timestamp", timestamp, sizeof(timestamp))) {
 		log_message("BROAD : msg process error : timestamp char");
 		return false;
 	}
 
-	snprintf(rx_buffer, buf_len,
-				"{\"type\": \"presence\",\"id\": \"nucleo-%02u\",\"ip\": \"%s\",\"timestamp\": \"%s\"}",
-				id, ip_char, timestamp);
-	log_message(rx_buffer);
+	osMutexWait(nodePresenceMutexHandle, osWaitForever);
+	nodes_presence[id].ip = *sender_ip;
+	nodes_presence[id].epoch = epoch;
+	osMutexRelease(nodePresenceMutexHandle);
+
+//	snprintf(rx_buffer, buf_len,
+//			"{\"type\": \"presence\",\"id\": \"nucleo-%02u\",\"ip\": \"%s\",\"timestamp\": \"%s\"}",
+//			id, ip_char, timestamp);
+//	log_message(rx_buffer);
+
+//	log_message("{\"type\": \"presence\",\"id\": \"nucleo-%02u\",\"ip\": \"%s\",\"timestamp\": \"%s\"}",
+//			id, ip_char, timestamp);
 }
 
 //bool parse_json_message(const char *raw_data, size_t data_len, Message_data_t *msg) {
@@ -1166,8 +1212,8 @@ void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request
 
 	conn = netconn_new(NETCONN_UDP); // New UDP connection
 	if (conn == NULL) {
-        log_message("NTP : Failed to create netconn!\r\n");
-        return;
+		log_message("NTP : Failed to create netconn!\r\n");
+		return;
 	}
 	netconn_set_recvtimeout(conn, 2000);
 
@@ -1232,11 +1278,11 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
 	}
 }
 
-void read_RTC() {
+uint32_t read_RTC() {
 	HAL_I2C_Master_Transmit(&hi2c1, RTC_write, &RTC_read_addr, 1,
-			HAL_MAX_DELAY);
+	HAL_MAX_DELAY);
 	HAL_I2C_Master_Receive(&hi2c1, RTC_read, RTC_read_buffer, RTC_hour_len - 1,
-			HAL_MAX_DELAY);
+	HAL_MAX_DELAY);
 
 	uint8_t sec = bcd_to_dec(RTC_read_buffer[0] & 0x7F);
 	uint8_t min = bcd_to_dec(RTC_read_buffer[1] & 0x7F);
@@ -1245,10 +1291,25 @@ void read_RTC() {
 	uint8_t month = bcd_to_dec(RTC_read_buffer[5] & 0x1F);
 	uint8_t year = bcd_to_dec(RTC_read_buffer[6]);
 
-	snprintf(RTC_timestamp_char, sizeof(RTC_timestamp_char),
-			"RTC : 20%02u-%02u-%02uT%02u:%02u:%02uZ", year, month, day, hour,
-			min, sec);
-	log_message(RTC_timestamp_char);
+	snprintf(RTC_timestamp_char, sizeof(RTC_timestamp_char), "RTC : 20%02u-%02u-%02uT%02u:%02u:%02uZ", year, month, day, hour, min, sec);
+//	log_message(RTC_timestamp_char);
+
+	return get_epoch_time(sec, min, hour, day, month, year);
+}
+
+uint32_t get_epoch_time(uint8_t sec, uint8_t min, uint8_t hour, uint8_t day, uint8_t month, uint8_t year) {
+	struct tm t = { 0 };
+
+	t.tm_sec = sec;
+	t.tm_min = min;
+	t.tm_hour = hour;
+	t.tm_mday = day;
+	t.tm_mon = month - 1;     // depuis janvier (0 - 11) -> - 1
+	t.tm_year = year + 100;    // années depuis 1900
+	t.tm_isdst = 0;             // desactive changement d'heure
+
+	time_t epoch = mktime(&t);
+	return (uint32_t) epoch;
 }
 
 void config_RTC() {
@@ -1284,7 +1345,7 @@ void config_RTC() {
 //	log_message(test);
 
 	HAL_I2C_Master_Transmit(&hi2c1, RTC_write, RTC_HOUR_CONFIG, RTC_hour_len,
-			HAL_MAX_DELAY);
+	HAL_MAX_DELAY);
 }
 
 //uint32_t get_FRAM_addr(uint8_t id, uint8_t axis) {
@@ -1303,7 +1364,6 @@ void config_RTC() {
 //	}
 //}
 
-
 /* USER CODE END 4 */
 
 /* USER CODE BEGIN Header_StartDefaultTask */
@@ -1313,11 +1373,10 @@ void config_RTC() {
  * @retval None
  */
 /* USER CODE END Header_StartDefaultTask */
-void StartDefaultTask(void const * argument)
-{
-  /* init code for LWIP */
-  MX_LWIP_Init();
-  /* USER CODE BEGIN 5 */
+void StartDefaultTask(void const *argument) {
+	/* init code for LWIP */
+	MX_LWIP_Init();
+	/* USER CODE BEGIN 5 */
 	struct netconn *ntp_conn = NULL;
 	ip_addr_t ntp_ip;
 	IP4_ADDR(&ntp_ip, 192, 168, 10, 165);
@@ -1333,17 +1392,9 @@ void StartDefaultTask(void const * argument)
 //	HAL_TIM_Base_Start_IT(&htim2);
 	HAL_TIM_Base_Start(&htim2);
 
-	HAL_I2C_Master_Transmit(&hi2c1, RTC_write, RTC_CHARGE_CONFIG,
-			RTC_charge_len, HAL_MAX_DELAY);
+	HAL_I2C_Master_Transmit(&hi2c1, RTC_write, RTC_CHARGE_CONFIG, RTC_charge_len, HAL_MAX_DELAY);
 
-	read_RTC();
-
-	Axis_acc_data_t test = { .x = 120, .y = -45, .z = 980, .epoch = 1795436880 };
-
-	char buffer2[128];
-	uint8_t len2 = sizeof(buffer2);
-	format_data_json(buffer2, len2, &test);
-	log_message(buffer2);
+//	read_RTC();
 
 	osSemaphoreWait(measureSemHandle, 0); // take the default available semaphore
 	HAL_ADC_Start_DMA(&hadc1, (uint32_t*) adc_value, 3);
@@ -1351,17 +1402,41 @@ void StartDefaultTask(void const * argument)
 	for (;;) {
 		osDelay(1000);
 //		log_message("Test");
+		epoch = read_RTC();
+//		log_message("New epoch : %" PRIu32, epoch);
 
-		if (!is_synced) {
+		if (!is_synced || !netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
 			sync_rtc_with_ntp(ntp_conn, &ntp_ip, ntp_request, ntp_req_len);
 			if (is_synced) {
 				config_RTC();
 			}
-		} else {
 		}
+
+		osMutexWait(nodePresenceMutexHandle, osWaitForever);
+
+		for (int i = 0; i < ID_COUNT; i++) {
+			if (epoch - nodes_presence[i].epoch < 40) {
+				if (nodes_presence[i].is_active == false) {
+					log_message("Active Node : ID = %02u", i);
+				}
+				nodes_presence[i].is_active = true;
+			} else {
+				if (nodes_presence[i].is_active == true) {
+					log_message("Inactive Node : ID = %02u", i);
+				}
+				nodes_presence[i].is_active = false;
+			}
+		}
+
+		osMutexRelease(nodePresenceMutexHandle);
+
+		if (Detection()) {
+			log_message("On va tous mourir");
+		}
+
 //		log_message(ip4addr_ntoa(&gnetif.ip_addr));
 	}
-  /* USER CODE END 5 */
+	/* USER CODE END 5 */
 }
 
 /* USER CODE BEGIN Header_startLogMessageTask */
@@ -1371,9 +1446,8 @@ void StartDefaultTask(void const * argument)
  * @retval None
  */
 /* USER CODE END Header_startLogMessageTask */
-void startLogMessageTask(void const * argument)
-{
-  /* USER CODE BEGIN startLogMessageTask */
+void startLogMessageTask(void const *argument) {
+	/* USER CODE BEGIN startLogMessageTask */
 	/* Infinite loop */
 	Message_t msg;
 	for (;;) {
@@ -1392,7 +1466,7 @@ void startLogMessageTask(void const * argument)
 ////			osMutexRelease(uartMutexHandle); //not necessary
 //		}
 	}
-  /* USER CODE END startLogMessageTask */
+	/* USER CODE END startLogMessageTask */
 }
 
 /* USER CODE BEGIN Header_startClientTask */
@@ -1402,42 +1476,53 @@ void startLogMessageTask(void const * argument)
  * @retval None
  */
 /* USER CODE END Header_startClientTask */
-void startClientTask(void const * argument)
-{
-  /* USER CODE BEGIN startClientTask */
+void startClientTask(void const *argument) {
+	/* USER CODE BEGIN startClientTask */
 	/* Infinite loop */
 	for (;;) {
 		struct netconn *conn;
 		ip_addr_t server_ip;
 		err_t err;
 
-//		IP4_ADDR(&server_ip, 192, 168, 1, 7); //use your own computer IP for testing with the python code
-		IP4_ADDR(&server_ip, 192, 168, 10, 165);
-		conn = netconn_new(NETCONN_TCP);
-
-		if (conn != NULL) {
-			err = netconn_connect(conn, &server_ip, 12345);
-			if (err == ERR_OK) {
-				const char *json =
-						"{\"type\": \"data\", \"payload\":\"1.1;1.2;1.3;10.9;10.8;10.7\"}";
-
-//				char json[128];
-//				uint8_t length = sizeof(json);
-//				format_data_json(json, length, total_self_max_values[i][self_max_value_index[i]].axes[i]);
-
-				log_message("[CLIENT] Sending : %s\r\n", json);
-				netconn_write(conn, json, strlen(json), NETCONN_COPY);
-			} else {
-				log_message("[CLIENT] Could not reach server.\r\n");
-			}
-			netconn_close(conn);
-			netconn_delete(conn);
-		} else {
-			log_message("[CLIENT] No connection available.\r\n");
+		while (!netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
+			osDelay(200);
 		}
-		osDelay(1000);
+
+//		IP4_ADDR(&server_ip, 192, 168, 1, 7); //use your own computer IP for testing with the python code
+//		IP4_ADDR(&server_ip, 192, 168, 10, 165);
+		osMutexWait(nodePresenceMutexHandle, osWaitForever);
+		for (int i = 0; i < ID_COUNT; i++) {
+			if (i == ID) {
+				continue;
+			}
+			if (nodes_presence[i].is_active == true) {
+				conn = netconn_new(NETCONN_TCP);
+				if (conn != NULL) {
+					//				err = netconn_connect(conn, &server_ip, 12345);
+					err = netconn_connect(conn, &nodes_presence[i].ip, 12345);
+					if (err == ERR_OK) {
+						char json[128];
+
+						snprintf(json, sizeof(json), "{\"type\": \"data\",\"id\": \"nucleo-%02u\",\"timestamp\": \"%s\","
+								"\"acceleration\": {\"Norme RMS\": %d},\"status\": \"normal\"}",
+						ID, lasts_self_max_values[lasts_self_max_value_index].epoch, lasts_self_max_values[lasts_self_max_value_index].RMS);
+
+						log_message("[CLIENT] Sending : %s\r\n", json);
+						netconn_write(conn, json, strlen(json), NETCONN_COPY);
+					} else {
+						log_message("[CLIENT] Could not reach server.\r\n");
+					}
+					netconn_close(conn);
+					netconn_delete(conn);
+				} else {
+					log_message("[CLIENT] No connection available.\r\n");
+				}
+			}
+		}
+		osMutexRelease(nodePresenceMutexHandle);
+		osDelay(5000);
 	}
-  /* USER CODE END startClientTask */
+	/* USER CODE END startClientTask */
 }
 
 /* USER CODE BEGIN Header_StartServerTask */
@@ -1447,9 +1532,8 @@ void startClientTask(void const * argument)
  * @retval None
  */
 /* USER CODE END Header_StartServerTask */
-void StartServerTask(void const * argument)
-{
-  /* USER CODE BEGIN StartServerTask */
+void StartServerTask(void const *argument) {
+	/* USER CODE BEGIN StartServerTask */
 	/* Infinite loop */
 	struct netconn *conn, *newconn;
 	struct netbuf *buf;
@@ -1462,6 +1546,9 @@ void StartServerTask(void const * argument)
 //	netconn_set_recvtimeout(conn, 1000);
 
 //	Message_data_t data_test;
+	while (!netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
+		osDelay(200);
+	}
 
 	/* Infinite loop inside task */
 	for (;;) {
@@ -1470,7 +1557,30 @@ void StartServerTask(void const * argument)
 				netbuf_data(buf, (void**) &data, &len); // without end of string character
 				data[len] = '\0';
 				log_message("[SERVER] Received : %s\r\n.", data);
-				process_data_message(data, len);
+
+				Global_acc_data_t node_acc_data;
+				uint8_t id;
+
+				if (process_data_message(data, len, &node_acc_data, &id) && id < ID_COUNT) {
+					// Traitement supplémentaire nécessaire pour la gestion de plusieurs valeurs enregistrées
+					total_node_max_values[id][0] = node_acc_data;
+
+					// TEMPORARY !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+					lasts_node_max_values[id][0] = node_acc_data;
+					// !!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!!
+
+					log_message("[SERVER] Received : RMS : %" PRIu16 ", Epoch : %" PRIu32, node_acc_data.RMS, node_acc_data.epoch);
+
+					uint32_t addr_FRAM = get_FRAM_addr(id, 0);
+
+					osMutexWait(SPIMutexHandle, osWaitForever);
+
+					SPI_req_t SPI_req = { .Read_NWrite = 0, .addr_FRAM = addr_FRAM, .length = 1 * GLOBAL_DATA_STRUCT_LEN, .ptr_data = &total_node_max_values[id][0] };
+
+					osMutexRelease(SPIMutexHandle);
+
+					xQueueSend(SPIQueueHandle, &SPI_req, 0);
+				}
 
 //				log_message("[SERVER] Received : %.*s\r\n.", len, data); // Force l'arret de la lecture après len
 //				if (parse_json_message(data, strlen(data), &data_test)) {
@@ -1496,7 +1606,7 @@ void StartServerTask(void const * argument)
 		}
 		osDelay(50);
 	}
-  /* USER CODE END StartServerTask */
+	/* USER CODE END StartServerTask */
 }
 
 /* USER CODE BEGIN Header_StartHeartBeatTask */
@@ -1506,16 +1616,15 @@ void StartServerTask(void const * argument)
  * @retval None
  */
 /* USER CODE END Header_StartHeartBeatTask */
-void StartHeartBeatTask(void const * argument)
-{
-  /* USER CODE BEGIN StartHeartBeatTask */
+void StartHeartBeatTask(void const *argument) {
+	/* USER CODE BEGIN StartHeartBeatTask */
 	/* Infinite loop */
 	for (;;) {
 		HAL_GPIO_TogglePin(LD1_GPIO_Port, LD1_Pin);
 		osDelay(500);
 
 	}
-  /* USER CODE END StartHeartBeatTask */
+	/* USER CODE END StartHeartBeatTask */
 }
 
 /* USER CODE BEGIN Header_StartAcquisitionTask */
@@ -1525,19 +1634,18 @@ void StartHeartBeatTask(void const * argument)
  * @retval None
  */
 /* USER CODE END Header_StartAcquisitionTask */
-void StartAcquisitionTask(void const * argument)
-{
-  /* USER CODE BEGIN StartAcquisitionTask */
+void StartAcquisitionTask(void const *argument) {
+	/* USER CODE BEGIN StartAcquisitionTask */
 	static uint16_t measurements[3][ADC_MEAN_WINDOW] = { 0 };
 	static uint32_t sum[3] = { 0 };
-	static uint16_t mv[3] = { 0 };
+	static int16_t mv[3] = { 0 };
 	static uint8_t meas_count = 0;
 	static uint8_t index_mean = 0;
 
 	static uint32_t mv_values[3][RMS_WINDOW] = { 0 }; // MV squared
 	static uint16_t RMS[3] = { 0 };
 	static uint32_t mv_buffer[3] = { 0 };
-	static uint32_t mean_sum[3] = { 0 };
+	static int32_t mean_sum[3] = { 0 };
 	static uint8_t index_rms = 0;
 	static uint8_t mean_count = 0;
 
@@ -1558,7 +1666,7 @@ void StartAcquisitionTask(void const * argument)
 				sum[i] -= measurements[i][index_mean];
 				sum[i] += adc_value[i];
 				measurements[i][index_mean] = adc_value[i];
-				mv[i] = sum[i] * ADC_TO_MV_FACTOR;
+				mv[i] = (sum[i] * ADC_TO_MV_FACTOR) - MV_0G; // factor contain the window
 				mv_buffer[i] = mv[i] * mv[i];
 			}
 
@@ -1589,25 +1697,34 @@ void StartAcquisitionTask(void const * argument)
 		index_mean = (index_mean + 1) % ADC_MEAN_WINDOW;
 
 		for (uint16_t i = 0; i < 3; i++) {
+			osMutexWait(SPIMutexHandle, osWaitForever);
 			if (RMS[i] > total_self_max_values[i][index_min[i]].axes[i]) {
-				Axis_acc_data_t value = { .x = RMS[0], .y = RMS[1], .z = RMS[2], .epoch = 1795436880 };
+				Axis_acc_data_t value = { .x = RMS[0], .y = RMS[1], .z = RMS[2], .epoch = epoch };
 
 				total_self_max_values[i][index_min[i]] = value;
-
 
 				for (uint16_t j = 0; j < SELF_MAX_VALUES_COUNT; j++) {
 					if (total_self_max_values[i][j].axes[i] < total_self_max_values[i][index_min[i]].axes[i]) {
 						index_min[i] = j;
 					}
 				}
+
+				uint32_t addr_FRAM = get_FRAM_addr(SELF_ID, i);
+
+				SPI_req_t SPI_req = { .Read_NWrite = 0, .addr_FRAM = addr_FRAM, .length = 10 * AXIS_DATA_STRUCT_LEN, .ptr_data = total_self_max_values[i] };
+
+				//			osMessagePut(SPIQueueHandle, (uint32_t*) &SPI_req, 2000);
+				xQueueSend(SPIQueueHandle, &SPI_req, 0);
 			}
+			osMutexRelease(SPIMutexHandle);
 		}
 
-		uint16_t RMS_global = sqrtf((uint32_t)RMS[0]*RMS[0] + (uint32_t)RMS[1]*RMS[1] + (uint32_t)RMS[2]*RMS[2]);
+		uint16_t RMS_global = sqrtf((uint32_t) RMS[0] * RMS[0] + (uint32_t) RMS[1] * RMS[1] + (uint32_t) RMS[2] * RMS[2]);
+//		log_message("Self global RMS value : %" PRIu16, RMS_global);
 
 
 		if (RMS_global > lasts_self_max_values[lasts_index_min].RMS) {
-			Global_acc_data_t value = { .RMS = RMS_global, .epoch = 1795436880 };
+			Global_acc_data_t value = { .RMS = RMS_global, .epoch = epoch };
 			lasts_self_max_values[lasts_index_min] = value;
 
 			if (RMS_global > lasts_self_max_values[lasts_self_max_value_index].RMS) {
@@ -1621,7 +1738,7 @@ void StartAcquisitionTask(void const * argument)
 			}
 		}
 	}
-  /* USER CODE END StartAcquisitionTask */
+	/* USER CODE END StartAcquisitionTask */
 }
 
 /* USER CODE BEGIN Header_StartmasterTask */
@@ -1631,32 +1748,32 @@ void StartAcquisitionTask(void const * argument)
  * @retval None
  */
 /* USER CODE END Header_StartmasterTask */
-void StartmasterTask(void const * argument)
-{
-  /* USER CODE BEGIN StartmasterTask */
+void StartmasterTask(void const *argument) {
+	/* USER CODE BEGIN StartmasterTask */
 	/* Infinite loop */
 	static bool pause = true; // by default the semaphore is available
 	for (;;) {
 		osSemaphoreWait(pauseSemHandle, osWaitForever);
 		if (pause == false) {
 			pause = true;
-			osThreadSuspend(clientTaskHandle);
-			osThreadSuspend(serverTaskHandle);
-			osThreadSuspend(heartBeatTaskHandle);
-			osThreadSuspend(defaultTaskHandle);
-			osThreadSuspend(logMessageTaskHandle);
-			osThreadSuspend(AcquisitionTaskHandle);
+			memset(lasts_self_max_values, 0, sizeof(lasts_self_max_values));
+//			osThreadSuspend(clientTaskHandle);
+//			osThreadSuspend(serverTaskHandle);
+//			osThreadSuspend(heartBeatTaskHandle);
+//			osThreadSuspend(defaultTaskHandle);
+//			osThreadSuspend(logMessageTaskHandle);
+//			osThreadSuspend(AcquisitionTaskHandle);
 		} else {
 			pause = false;
-			osThreadResume(clientTaskHandle);
-			osThreadResume(serverTaskHandle);
-			osThreadResume(heartBeatTaskHandle);
-			osThreadResume(defaultTaskHandle);
-			osThreadResume(logMessageTaskHandle);
-			osThreadResume(AcquisitionTaskHandle);
+//			osThreadResume(clientTaskHandle);
+//			osThreadResume(serverTaskHandle);
+//			osThreadResume(heartBeatTaskHandle);
+//			osThreadResume(defaultTaskHandle);
+//			osThreadResume(logMessageTaskHandle);
+//			osThreadResume(AcquisitionTaskHandle);
 		}
 	}
-  /* USER CODE END StartmasterTask */
+	/* USER CODE END StartmasterTask */
 }
 
 /* USER CODE BEGIN Header_StartBroadcastSendTask */
@@ -1666,9 +1783,8 @@ void StartmasterTask(void const * argument)
  * @retval None
  */
 /* USER CODE END Header_StartBroadcastSendTask */
-void StartBroadcastSendTask(void const * argument)
-{
-  /* USER CODE BEGIN StartBroadcastSendTask */
+void StartBroadcastSendTask(void const *argument) {
+	/* USER CODE BEGIN StartBroadcastSendTask */
 	/* Infinite loop */
 	struct netconn *conn = NULL;
 	struct netbuf *buf;
@@ -1685,6 +1801,10 @@ void StartBroadcastSendTask(void const * argument)
 	uint8_t length = strlen(msg) + 1;
 	log_message(msg);
 
+	while (!netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
+		osDelay(200);
+	}
+
 	for (;;) {
 		if (conn != NULL) {
 			buf = netbuf_new(); // Create an empty buffer
@@ -1693,9 +1813,9 @@ void StartBroadcastSendTask(void const * argument)
 				if (data != NULL) {
 					memcpy(data, msg, length); // Copy the message in the buffer
 					err = netconn_sendto(conn, buf, &broadcast_ip, 12347); // Send the message through broadcast
-					if (err == ERR_OK) {
-						log_message("Broadcast sent");
-					}
+//					if (err == ERR_OK) {
+//						log_message("Broadcast sent");
+//					}
 				}
 				netbuf_delete(buf);
 			}
@@ -1708,7 +1828,7 @@ void StartBroadcastSendTask(void const * argument)
 		}
 		osDelay(5000);
 	}
-  /* USER CODE END StartBroadcastSendTask */
+	/* USER CODE END StartBroadcastSendTask */
 }
 
 /* USER CODE BEGIN Header_StartBroadcastReadTask */
@@ -1718,14 +1838,17 @@ void StartBroadcastSendTask(void const * argument)
  * @retval None
  */
 /* USER CODE END Header_StartBroadcastReadTask */
-void StartBroadcastReadTask(void const * argument)
-{
-  /* USER CODE BEGIN StartBroadcastReadTask */
+void StartBroadcastReadTask(void const *argument) {
+	/* USER CODE BEGIN StartBroadcastReadTask */
 	/* Infinite loop */
 	struct netconn *conn = NULL;
 	struct netbuf *buf;
 	err_t err;
 	char rx_buffer[128]; // Buffer
+
+	while (!netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
+		osDelay(200);
+	}
 
 	for (;;) {
 		if (conn != NULL) {
@@ -1744,7 +1867,7 @@ void StartBroadcastReadTask(void const * argument)
 //				u16_t sender_port = netbuf_fromport(buf);
 //				log_message(ipaddr_ntoa(sender_ip)); // !!!! ntoa utilise un buffer unique
 
-				process_presence_message(rx_buffer, sizeof(rx_buffer));
+				process_presence_message(rx_buffer, sizeof(rx_buffer), netbuf_fromaddr(buf));
 //				if (! process_presence_message(rx_buffer, sizeof(rx_buffer))) {
 //					log_message("BROAD : msg process error");
 //				}
@@ -1766,126 +1889,125 @@ void StartBroadcastReadTask(void const * argument)
 			}
 		}
 	}
-  /* USER CODE END StartBroadcastReadTask */
+	/* USER CODE END StartBroadcastReadTask */
 }
 
 /* USER CODE BEGIN Header_StartGatekeeperFRAM */
 /**
-* @brief Function implementing the GatekeeperFRAM thread.
-* @param argument: Not used
-* @retval None
-*/
+ * @brief Function implementing the GatekeeperFRAM thread.
+ * @param argument: Not used
+ * @retval None
+ */
 /* USER CODE END Header_StartGatekeeperFRAM */
-void StartGatekeeperFRAM(void const * argument)
-{
-  /* USER CODE BEGIN StartGatekeeperFRAM */
-  /* Infinite loop */
-  for(;;)
-  {
-    osDelay(1);
-  }
-  /* USER CODE END StartGatekeeperFRAM */
-}
+void StartGatekeeperFRAM(void const *argument) {
+	/* USER CODE BEGIN StartGatekeeperFRAM */
+	/*
+	 typedef struct {
+	 bool Read_NWrite; // 0 : Write | 1 : Read
+	 uint32_t addr_FRAM;	//adresse dans la FRAM
+	 uint32_t *ptr_data; // adresse de la donnée source à écrire et adresse de la donnée dans la quelle la fonction écrit les données lues
+	 uint8_t length; // nombre d'octets de la donnée à écrire/lire
+	 } SPI_req_t;
 
-/* USER CODE BEGIN Header_StartGT_FRAM */
-/**
-* @brief Function implementing the GT_FRAM thread.
-* @param argument: Not used
-* @retval None
-*/
-/* USER CODE END Header_StartGT_FRAM */
-void StartGT_FRAM(void const * argument)
-{
-  /* USER CODE BEGIN StartGT_FRAM */
+	 typedef struct {
+	 union {
+	 struct {
+	 uint16_t x;
+	 uint16_t y;
+	 uint16_t z;
+	 };
+	 uint16_t axes[3]; // Partage la même mémoire que x, y et z
+	 };
+	 uint32_t epoch;
+	 } Axis_acc_data_t;
+
+	 */
 	osEvent event;
-
 
 	SPI_req_t SPI_request;
 
 	uint8_t conf[4];
-  /* Infinite loop */
-  for(;;)
-  {
-	  event = osMessageGet(SPIQueueHandle, osWaitForever); // on passe une structure qui contient les données de la structure Acc_data_t
+	/* Infinite loop */
+	for (;;) {
+//		event = osMessageGet(SPIQueueHandle, osWaitForever); // on passe une structure qui contient les données de la structure Acc_data_t
+		xQueueReceive(SPIQueueHandle, &SPI_request, portMAX_DELAY);
 
-	SPI_request = *(SPI_req_t *)event.value.v;
+		osMutexWait(SPIMutexHandle, osWaitForever);
 
-	if (SPI_request.RD == 0) // Écriture FRAM
-	{
+//		SPI_request = *(SPI_req_t*) event.value.p;
 
-		conf[0] = Write_EN;
-		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port,FRAM_NCS_Pin, GPIO_PIN_RESET);
-		HAL_SPI_Transmit(&hspi4, &conf[0], 1, 100);
-		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin,  GPIO_PIN_SET);
+		if (SPI_request.Read_NWrite == 0) { // Écriture FRAM
 
+			conf[0] = WREN;
+			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_RESET);
+			HAL_SPI_Transmit(&hspi4, &conf[0], 1, 100);
+			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
 
-		conf[0] = Write;
-		conf[1] = (uint8_t)((SPI_request.addr_FRAM >> 16) & 0xFF);
-		conf[2] = (uint8_t)((SPI_request.addr_FRAM >> 8) & 0xFF);
-		conf[3] = (uint8_t)(SPI_request.addr_FRAM & 0xFF);
+			conf[0] = WRITE;
+			conf[1] = (uint8_t) ((SPI_request.addr_FRAM >> 16) & 0xFF);
+			conf[2] = (uint8_t) ((SPI_request.addr_FRAM >> 8) & 0xFF);
+			conf[3] = (uint8_t) (SPI_request.addr_FRAM & 0xFF);
 
-		// 5 données de 16 bits par structures * 10 au maximum -> 50 + 32 bits d'adresses (19 bits d'adresse) -> 2 + configuration (READ & Write) -> 1
-		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port,FRAM_NCS_Pin,GPIO_PIN_RESET);
-		HAL_SPI_Transmit(&hspi4, conf, 4, 100);
-		HAL_SPI_Transmit(&hspi4, (uint8_t *) SPI_request.addr_data, SPI_request.length, 100); // les datats écrites sont passées sous formes de tableau de uint16 et la longeur correspond au nombre de structures passées
-		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port,FRAM_NCS_Pin, GPIO_PIN_SET);
+			// 5 données de 16 bits par structures * 10 au maximum -> 50 + 32 bits d'adresses (19 bits d'adresse) -> 2 + configuration (READ & Write) -> 1
+			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_RESET);
+			HAL_SPI_Transmit(&hspi4, conf, 4, 100);
+			HAL_SPI_Transmit(&hspi4, (uint8_t*) SPI_request.ptr_data, SPI_request.length, 100); // les datats écrites sont passées sous formes de tableau de uint16 et la longeur correspond au nombre de structures passées
+
+			// Valeurs sont stockées en RAM en LSB puis MSB => pour la lecture faut inverser
+
+			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
+		} else { // Lecture FRAM
+			conf[0] = READ;
+			conf[1] = (uint8_t) ((SPI_request.addr_FRAM >> 16) & 0xFF);
+			conf[2] = (uint8_t) ((SPI_request.addr_FRAM >> 8) & 0xFF);
+			conf[3] = (uint8_t) (SPI_request.addr_FRAM & 0xFF);
+
+			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_RESET);
+			HAL_SPI_Transmit(&hspi4, conf, 4, 100);
+			HAL_SPI_Receive(&hspi4, (uint8_t*) SPI_request.ptr_data, SPI_request.length, 100);
+
+			// Remet en RAM dans le meme ordre
+
+			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
+
+		}
+
+		osMutexRelease(SPIMutexHandle);
 	}
-	else // Lecture FRAM
-	{
-		conf[0] = Read;
-		conf[1] = (uint8_t)((SPI_request.addr_FRAM >> 16) & 0xFF);
-		conf[2] = (uint8_t)((SPI_request.addr_FRAM >> 8) & 0xFF);
-		conf[3] = (uint8_t)(SPI_request.addr_FRAM & 0xFF);
-
-		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port,FRAM_NCS_Pin,GPIO_PIN_RESET);
-		HAL_SPI_Transmit(&hspi4, conf, 4, 100);
-		HAL_SPI_Receive(&hspi4, (uint8_t *) SPI_request.addr_data , SPI_request.length, 100);
-		HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
-
-	}
-
-	// Désactivation FRAM
-
-	// Signaler la fin de l'opération
-
-	osSemaphoreRelease(SPI_modifHandle);
-  }
-  /* USER CODE END StartGT_FRAM */
+	/* USER CODE END StartGatekeeperFRAM */
 }
 
 /**
-  * @brief  Period elapsed callback in non blocking mode
-  * @note   This function is called  when TIM6 interrupt took place, inside
-  * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
-  * a global variable "uwTick" used as application time base.
-  * @param  htim : TIM handle
-  * @retval None
-  */
-void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
-{
-  /* USER CODE BEGIN Callback 0 */
+ * @brief  Period elapsed callback in non blocking mode
+ * @note   This function is called  when TIM6 interrupt took place, inside
+ * HAL_TIM_IRQHandler(). It makes a direct call to HAL_IncTick() to increment
+ * a global variable "uwTick" used as application time base.
+ * @param  htim : TIM handle
+ * @retval None
+ */
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim) {
+	/* USER CODE BEGIN Callback 0 */
 
-  /* USER CODE END Callback 0 */
-  if (htim->Instance == TIM6) {
-    HAL_IncTick();
-  }
-  /* USER CODE BEGIN Callback 1 */
+	/* USER CODE END Callback 0 */
+	if (htim->Instance == TIM6) {
+		HAL_IncTick();
+	}
+	/* USER CODE BEGIN Callback 1 */
 
-  /* USER CODE END Callback 1 */
+	/* USER CODE END Callback 1 */
 }
 
 /**
-  * @brief  This function is executed in case of error occurrence.
-  * @retval None
-  */
-void Error_Handler(void)
-{
-  /* USER CODE BEGIN Error_Handler_Debug */
+ * @brief  This function is executed in case of error occurrence.
+ * @retval None
+ */
+void Error_Handler(void) {
+	/* USER CODE BEGIN Error_Handler_Debug */
 	/* User can add his own implementation to report the HAL error return state */
 	__disable_irq();
 	while (1) {
 	}
-  /* USER CODE END Error_Handler_Debug */
+	/* USER CODE END Error_Handler_Debug */
 }
 
 #ifdef  USE_FULL_ASSERT
