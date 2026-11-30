@@ -231,6 +231,7 @@ bool Detection();
 float Transform_g(uint16_t tension);
 uint32_t Determine_addr(uint8_t id, uint8_t data_name);
 uint32_t get_epoch_time(uint8_t sec, uint8_t min, uint8_t hour, uint8_t day, uint8_t month, uint8_t year);
+bool Peak_Detection(int16_t value);
 
 volatile uint16_t adc_value[3] = { 0 };
 
@@ -863,6 +864,43 @@ float mV_to_g(uint16_t tension) {
 //float mV_to_g(uint16_t tension) {
 //	return (tension - MV_0G) / SENSIVITY_ACC;
 //}
+
+
+bool Peak_Detection(int16_t value)
+{
+    static int16_t last_value = 0;
+    static bool already_detected = false;
+    bool detection = false;
+
+    if (value > last_value && last_value > 0)
+    {
+        already_detected = false;
+    }
+    else if (value < last_value && last_value > 0)
+    {
+        if (!already_detected)
+        {
+            detection = true;
+            already_detected = true;
+        }
+    }
+    else if (value < last_value && last_value < 0)
+    {
+        already_detected = false;
+    }
+    else if (value > last_value && last_value < 0)
+    {
+        if (!already_detected)
+        {
+            detection = true;
+            already_detected = true;
+        }
+    }
+
+    last_value = value;
+    return detection;
+}
+
 
 bool Detection() {
 	uint8_t node_detection_counter = 0;
