@@ -167,8 +167,6 @@ typedef enum {
 	STATUS_NORMAL = 0, STATUS_ALERTE = 1
 } Status_t;
 
-static const char *const STATUS_STRINGS[] = { [STATUS_NORMAL] = "normal", [STATUS_ALERTE] = "alerte" };
-
 typedef struct __attribute__((packed)) {
 	union {
 		struct {
@@ -231,13 +229,11 @@ bool Detection();
 float Transform_g(uint16_t tension);
 uint32_t Determine_addr(uint8_t id, uint8_t data_name);
 uint32_t get_epoch_time(uint8_t sec, uint8_t min, uint8_t hour, uint8_t day, uint8_t month, uint8_t year);
-bool Peak_Detection(int16_t value);
 
 volatile uint16_t adc_value[3] = { 0 };
 
 const static uint16_t RTC_write = 0b11010000;
 const static uint16_t RTC_read = 0b11010001;
-const static uint8_t RTC_read_addr = 0;
 
 uint8_t RTC_HOUR_CONFIG[] = { //16h30m00s lundi 16 November 2026
 		0b00, 0b00000000, // secondes : STOP + 3x 10 SEC + 4x 1 SEC
@@ -858,49 +854,37 @@ uint32_t get_FRAM_addr(uint8_t id, uint8_t axis) {
 }
 
 float mV_to_g(uint16_t tension) {
-	return (float)tension / SENSIVITY_ACC;
+	return (float) tension / SENSIVITY_ACC;
 }
 
 //float mV_to_g(uint16_t tension) {
 //	return (tension - MV_0G) / SENSIVITY_ACC;
 //}
 
+bool Peak_Detection(int16_t value) {
+	static int16_t last_value = 0;
+	static bool already_detected = false;
+	bool detection = false;
 
-bool Peak_Detection(int16_t value)
-{
-    static int16_t last_value = 0;
-    static bool already_detected = false;
-    bool detection = false;
+	if (value > last_value && last_value > 0) {
+		already_detected = false;
+	} else if (value < last_value && last_value > 0) {
+		if (!already_detected) {
+			detection = true;
+			already_detected = true;
+		}
+	} else if (value < last_value && last_value < 0) {
+		already_detected = false;
+	} else if (value > last_value && last_value < 0) {
+		if (!already_detected) {
+			detection = true;
+			already_detected = true;
+		}
+	}
 
-    if (value > last_value && last_value > 0)
-    {
-        already_detected = false;
-    }
-    else if (value < last_value && last_value > 0)
-    {
-        if (!already_detected)
-        {
-            detection = true;
-            already_detected = true;
-        }
-    }
-    else if (value < last_value && last_value < 0)
-    {
-        already_detected = false;
-    }
-    else if (value > last_value && last_value < 0)
-    {
-        if (!already_detected)
-        {
-            detection = true;
-            already_detected = true;
-        }
-    }
-
-    last_value = value;
-    return detection;
+	last_value = value;
+	return detection;
 }
-
 
 bool Detection() {
 	uint8_t node_detection_counter = 0;
@@ -951,8 +935,8 @@ void Send_message(char *message) {
 	uint8_t Lenght = strlen(message);
 	char End = '\n';
 
-	HAL_UART_Transmit(&huart3, message, Lenght, HAL_MAX_DELAY);
-	HAL_UART_Transmit(&huart3, &End, 1, HAL_MAX_DELAY);
+	HAL_UART_Transmit(&huart3, (uint8_t*) message, Lenght, HAL_MAX_DELAY);
+	HAL_UART_Transmit(&huart3, (uint8_t*) &End, 1, HAL_MAX_DELAY);
 }
 
 void format_presence_json(char *buffer, uint8_t buffer_size) {
@@ -1017,6 +1001,9 @@ bool process_data_message(const char *rx_buffer, const uint8_t buf_len, Global_a
 	char id_char[10];
 //	uint8_t id;
 	char timestamp[24];
+	int year, month, day, hour, min, sec;
+	uint32_t msg_epoch;
+
 	uint16_t RMS;
 
 	if (!json_get_string(rx_buffer, "id", id_char, sizeof(id_char))) {
@@ -1032,12 +1019,22 @@ bool process_data_message(const char *rx_buffer, const uint8_t buf_len, Global_a
 		return false;
 	}
 
-	node_acc_data->RMS = RMS;
-	node_acc_data->epoch = epoch;
+	if (sscanf(timestamp, "%d-%d-%dT%d:%d:%dZ", &year, &month, &day, &hour, &min, &sec) == 6) {
+		msg_epoch = (uint32_t) get_epoch_time(sec, min, hour, day, month, year);
 
-	snprintf(rx_buffer, buf_len, "{\"type\": \"data\",\"id\": \"nucleo-%02u\",\"timestamp\": \"%s\","
+		log_message("Epoch time : %" PRIu32, msg_epoch);
+	} else {
+		log_message("Epoch time : Format invalide.");
+		return false;
+	}
+
+	node_acc_data->RMS = RMS;
+	node_acc_data->epoch = msg_epoch;
+
+	log_message("{\"type\": \"data\",\"id\": \"nucleo-%02u\",\"timestamp\": \"%s\","
 			"\"acceleration\": {\"Norme RMS\": %d},\"status\": \"normal\"}", *id, timestamp, RMS);
-	log_message(rx_buffer);
+
+	return true;
 }
 
 bool process_presence_message(const char *rx_buffer, const uint8_t buf_len, const ip_addr_t *sender_ip) {
@@ -1079,6 +1076,8 @@ bool process_presence_message(const char *rx_buffer, const uint8_t buf_len, cons
 
 //	log_message("{\"type\": \"presence\",\"id\": \"nucleo-%02u\",\"ip\": \"%s\",\"timestamp\": \"%s\"}",
 //			id, ip_char, timestamp);
+
+	return true;
 }
 
 //bool parse_json_message(const char *raw_data, size_t data_len, Message_data_t *msg) {
@@ -1267,7 +1266,7 @@ void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request
 					if (netconn_recv(conn, &recv_buf) == ERR_OK && recv_buf != NULL) {
 						uint16_t len;
 						uint8_t *rx_data;
-						netbuf_data(recv_buf, &rx_data, &len);
+						netbuf_data(recv_buf, (void**) &rx_data, &len);
 
 						if (len >= 48 && rx_data != NULL) {
 							uint32_t timestamp;
@@ -1317,10 +1316,8 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
 }
 
 uint32_t read_RTC() {
-	HAL_I2C_Master_Transmit(&hi2c1, RTC_write, &RTC_read_addr, 1,
-	HAL_MAX_DELAY);
-	HAL_I2C_Master_Receive(&hi2c1, RTC_read, RTC_read_buffer, RTC_hour_len - 1,
-	HAL_MAX_DELAY);
+	HAL_I2C_Master_Transmit(&hi2c1, RTC_write, (uint8_t *)0, 1, HAL_MAX_DELAY);
+	HAL_I2C_Master_Receive(&hi2c1, RTC_read, RTC_read_buffer, RTC_hour_len - 1, HAL_MAX_DELAY);
 
 	uint8_t sec = bcd_to_dec(RTC_read_buffer[0] & 0x7F);
 	uint8_t min = bcd_to_dec(RTC_read_buffer[1] & 0x7F);
@@ -1519,7 +1516,7 @@ void startClientTask(void const *argument) {
 	/* Infinite loop */
 	for (;;) {
 		struct netconn *conn;
-		ip_addr_t server_ip;
+//		ip_addr_t server_ip;
 		err_t err;
 
 		while (!netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
@@ -1541,9 +1538,17 @@ void startClientTask(void const *argument) {
 					if (err == ERR_OK) {
 						char json[128];
 
+						struct tm *tm_info = gmtime((time_t *)&epoch);
+						char timestamp_buffer[25];
+
+						if (tm_info != NULL) {
+							strftime(timestamp_buffer, sizeof(timestamp_buffer), "%Y-%m-%dT%H:%M:%SZ", tm_info);
+							printf("Timestamp : %s\n", timestamp_buffer);
+						}
+
 						snprintf(json, sizeof(json), "{\"type\": \"data\",\"id\": \"nucleo-%02u\",\"timestamp\": \"%s\","
 								"\"acceleration\": {\"Norme RMS\": %d},\"status\": \"normal\"}",
-						ID, lasts_self_max_values[lasts_self_max_value_index].epoch, lasts_self_max_values[lasts_self_max_value_index].RMS);
+						ID, timestamp_buffer, lasts_self_max_values[lasts_self_max_value_index].RMS);
 
 						log_message("[CLIENT] Sending : %s\r\n", json);
 						netconn_write(conn, json, strlen(json), NETCONN_COPY);
@@ -1613,7 +1618,7 @@ void StartServerTask(void const *argument) {
 
 					osMutexWait(SPIMutexHandle, osWaitForever);
 
-					SPI_req_t SPI_req = { .Read_NWrite = 0, .addr_FRAM = addr_FRAM, .length = 1 * GLOBAL_DATA_STRUCT_LEN, .ptr_data = &total_node_max_values[id][0] };
+					SPI_req_t SPI_req = { .Read_NWrite = 0, .addr_FRAM = addr_FRAM, .length = 1 * GLOBAL_DATA_STRUCT_LEN, .ptr_data = (uint32_t *) &total_node_max_values[id][0] };
 
 					osMutexRelease(SPIMutexHandle);
 
@@ -1749,7 +1754,7 @@ void StartAcquisitionTask(void const *argument) {
 
 				uint32_t addr_FRAM = get_FRAM_addr(SELF_ID, i);
 
-				SPI_req_t SPI_req = { .Read_NWrite = 0, .addr_FRAM = addr_FRAM, .length = 10 * AXIS_DATA_STRUCT_LEN, .ptr_data = total_self_max_values[i] };
+				SPI_req_t SPI_req = { .Read_NWrite = 0, .addr_FRAM = addr_FRAM, .length = 10 * AXIS_DATA_STRUCT_LEN, .ptr_data = (uint32_t *) total_self_max_values[i] };
 
 				//			osMessagePut(SPIQueueHandle, (uint32_t*) &SPI_req, 2000);
 				xQueueSend(SPIQueueHandle, &SPI_req, 0);
@@ -1759,7 +1764,6 @@ void StartAcquisitionTask(void const *argument) {
 
 		uint16_t RMS_global = sqrtf((uint32_t) RMS[0] * RMS[0] + (uint32_t) RMS[1] * RMS[1] + (uint32_t) RMS[2] * RMS[2]);
 //		log_message("Self global RMS value : %" PRIu16, RMS_global);
-
 
 		if (RMS_global > lasts_self_max_values[lasts_index_min].RMS) {
 			Global_acc_data_t value = { .RMS = RMS_global, .epoch = epoch };
@@ -1851,9 +1855,9 @@ void StartBroadcastSendTask(void const *argument) {
 				if (data != NULL) {
 					memcpy(data, msg, length); // Copy the message in the buffer
 					err = netconn_sendto(conn, buf, &broadcast_ip, 12347); // Send the message through broadcast
-//					if (err == ERR_OK) {
+					if (err == ERR_OK) {
 //						log_message("Broadcast sent");
-//					}
+					}
 				}
 				netbuf_delete(buf);
 			}
@@ -1939,29 +1943,6 @@ void StartBroadcastReadTask(void const *argument) {
 /* USER CODE END Header_StartGatekeeperFRAM */
 void StartGatekeeperFRAM(void const *argument) {
 	/* USER CODE BEGIN StartGatekeeperFRAM */
-	/*
-	 typedef struct {
-	 bool Read_NWrite; // 0 : Write | 1 : Read
-	 uint32_t addr_FRAM;	//adresse dans la FRAM
-	 uint32_t *ptr_data; // adresse de la donnée source à écrire et adresse de la donnée dans la quelle la fonction écrit les données lues
-	 uint8_t length; // nombre d'octets de la donnée à écrire/lire
-	 } SPI_req_t;
-
-	 typedef struct {
-	 union {
-	 struct {
-	 uint16_t x;
-	 uint16_t y;
-	 uint16_t z;
-	 };
-	 uint16_t axes[3]; // Partage la même mémoire que x, y et z
-	 };
-	 uint32_t epoch;
-	 } Axis_acc_data_t;
-
-	 */
-	osEvent event;
-
 	SPI_req_t SPI_request;
 
 	uint8_t conf[4];

@@ -75,8 +75,8 @@ all: main-build
 main-build: Project.elf secondary-outputs
 
 # Tool invocations
-Project.elf Project.map: $(OBJS) $(USER_OBJS) C:\Users\marti\Desktop\Projet_programmation\STM32\Projet\Projet_detecteur_sismique\Project\STM32F767ZITX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
-	arm-none-eabi-gcc -o "Project.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m7 -T"C:\Users\marti\Desktop\Projet_programmation\STM32\Projet\Projet_detecteur_sismique\Project\STM32F767ZITX_FLASH.ld" --specs=nosys.specs -Wl,-Map="Project.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb -Wl,--start-group -lc -lm -Wl,--end-group
+Project.elf Project.map: $(OBJS) $(USER_OBJS) C:\Program\ Files\ (x86)\STM32_workspace\Project\STM32F767ZITX_FLASH.ld makefile objects.list $(OPTIONAL_TOOL_DEPS)
+	arm-none-eabi-gcc -o "Project.elf" @"objects.list" $(USER_OBJS) $(LIBS) -mcpu=cortex-m7 -T"C:\Program Files (x86)\STM32_workspace\Project\STM32F767ZITX_FLASH.ld" --specs=nosys.specs -Wl,-Map="Project.map" -Wl,--gc-sections -static --specs=nano.specs -mfpu=fpv5-d16 -mfloat-abi=hard -mthumb -u _printf_float -Wl,--start-group -lc -lm -Wl,--end-group
 	@echo 'Finished building target: $@'
 	@echo ' '
 
