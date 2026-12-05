@@ -81,10 +81,12 @@ osThreadId masterTaskHandle;
 osThreadId BroadcastSendTaHandle;
 osThreadId BroadcastReadTaHandle;
 osThreadId GatekeeperFRAMHandle;
+osThreadId RTCTaskHandle;
 osMessageQId messageQueueHandle;
 osMessageQId SPIQueueHandle;
 osMutexId SPIMutexHandle;
 osMutexId nodePresenceMutexHandle;
+osMutexId selfLastDataMutexHandle;
 osSemaphoreId measureSemHandle;
 osSemaphoreId pauseSemHandle;
 /* USER CODE BEGIN PV */
@@ -112,6 +114,7 @@ void StartmasterTask(void const *argument);
 void StartBroadcastSendTask(void const *argument);
 void StartBroadcastReadTask(void const *argument);
 void StartGatekeeperFRAM(void const *argument);
+void StartRTCTask(void const *argument);
 
 /* USER CODE BEGIN PFP */
 
@@ -161,7 +164,9 @@ void StartGatekeeperFRAM(void const *argument);
 //const static uint8_t ID = 8;
 
 //static struct udp_pcb *ntp_pcb;
-static bool is_synced = false;
+static volatile bool is_synced = false;
+static volatile bool alarm = false;
+static volatile bool pause = false;
 
 typedef enum {
 	STATUS_NORMAL = 0, STATUS_ALERTE = 1
@@ -218,18 +223,6 @@ uint32_t epoch;
 
 extern struct netif gnetif;
 
-void log_message(const char *format, ...);
-//void sync_rtc_with_ntp();
-//void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request);
-void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request, uint16_t req_len);
-void ntp_receive(void *arg, struct udp_pcb *pcb, struct pbuf *p, const ip_addr_t *addr, u16_t port);
-void Send_message(char *message);
-uint8_t bcd_to_dec(uint8_t val);
-bool Detection();
-float Transform_g(uint16_t tension);
-uint32_t Determine_addr(uint8_t id, uint8_t data_name);
-uint32_t get_epoch_time(uint8_t sec, uint8_t min, uint8_t hour, uint8_t day, uint8_t month, uint8_t year);
-
 volatile uint16_t adc_value[3] = { 0 };
 
 const static uint16_t RTC_write = 0b11010000;
@@ -266,8 +259,39 @@ Global_acc_data_t total_node_max_values[ID_COUNT][NODE_MAX_VALUES_COUNT] = { 0 }
 Global_acc_data_t lasts_node_max_values[ID_COUNT][NODE_MAX_VALUES_COUNT] = { 0 };
 
 static uint8_t lasts_self_max_value_index = 0;
+static uint8_t lasts_self_min_value_index = 0;
 
 Node_presence_t nodes_presence[ID_COUNT] = { 0 };
+
+// UART fonctions
+void log_message(const char *format, ...);
+void Send_message(char *message);
+
+// RTC and NTP
+bool sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request, uint16_t req_len);
+uint32_t read_RTC(void);
+void config_RTC(void);
+uint32_t get_epoch_time(uint8_t sec, uint8_t min, uint8_t hour, uint8_t day, uint8_t month, uint8_t year);
+uint8_t bcd_to_dec(uint8_t val);
+uint8_t dec_to_bcd(uint8_t val);
+
+// Detection functions
+float mV_to_g(uint16_t tension);
+bool Peak_Detection(int16_t value);
+bool Detection(void);
+
+// JSON and network messages
+void format_presence_json(char *buffer, uint8_t buffer_size);
+bool process_data_message(const char *rx_buffer, const uint8_t buf_len, Global_acc_data_t *node_acc_data, uint8_t *id);
+bool process_presence_message(const char *rx_buffer, const uint8_t buf_len, const ip_addr_t *sender_ip);
+static bool json_get_string(const char *json, const char *key, char *dest, size_t max_len);
+static bool json_get_uint16(const char *json, const char *key, uint16_t *out_val);
+static bool json_get_id(const char *json, uint8_t *out_val);
+
+// FRAM
+uint32_t get_FRAM_addr(uint8_t id, uint8_t axis);
+static void FRAM_Write(uint32_t addr, uint8_t *data, uint16_t length);
+static void FRAM_Read(uint32_t addr, uint8_t *data, uint16_t length);
 
 /* USER CODE END 0 */
 
@@ -307,6 +331,15 @@ int main(void) {
 	MX_I2C1_Init();
 	MX_SPI4_Init();
 	/* USER CODE BEGIN 2 */
+	uint16_t self_all_len = 3 * SELF_MAX_VALUES_COUNT * AXIS_DATA_STRUCT_LEN;
+	uint16_t nodes_all_len = ID_COUNT * NODE_MAX_VALUES_COUNT * GLOBAL_DATA_STRUCT_LEN;
+
+	uint32_t addr_FRAM = get_FRAM_addr(SELF_ID, 0);
+	FRAM_Read(addr_FRAM, (uint8_t*) total_self_max_values, self_all_len);
+
+	addr_FRAM = get_FRAM_addr(0, 0);
+	FRAM_Read(addr_FRAM, (uint8_t*) total_node_max_values, nodes_all_len);
+
 	/* USER CODE END 2 */
 
 	/* Create the mutex(es) */
@@ -317,6 +350,10 @@ int main(void) {
 	/* definition and creation of nodePresenceMutex */
 	osMutexDef(nodePresenceMutex);
 	nodePresenceMutexHandle = osMutexCreate(osMutex(nodePresenceMutex));
+
+	/* definition and creation of selfLastDataMutex */
+	osMutexDef(selfLastDataMutex);
+	selfLastDataMutexHandle = osMutexCreate(osMutex(selfLastDataMutex));
 
 	/* USER CODE BEGIN RTOS_MUTEX */
 	/* add mutexes, ... */
@@ -394,6 +431,10 @@ int main(void) {
 	/* definition and creation of GatekeeperFRAM */
 	osThreadDef(GatekeeperFRAM, StartGatekeeperFRAM, osPriorityBelowNormal, 0, 256);
 	GatekeeperFRAMHandle = osThreadCreate(osThread(GatekeeperFRAM), NULL);
+
+	/* definition and creation of RTCTask */
+	osThreadDef(RTCTask, StartRTCTask, osPriorityBelowNormal, 0, 256);
+	RTCTaskHandle = osThreadCreate(osThread(RTCTask), NULL);
 
 	/* USER CODE BEGIN RTOS_THREADS */
 	/* add threads, ... */
@@ -890,14 +931,19 @@ bool Detection() {
 	uint8_t node_detection_counter = 0;
 	uint8_t valid_node_counter = 0;
 
+	osMutexWait(selfLastDataMutexHandle, osWaitForever);
+
 	float self_max_RMS_g = mV_to_g(lasts_self_max_values[lasts_self_max_value_index].RMS);
 //	log_message("Self max mV value : %" PRIu16, lasts_self_max_values[lasts_self_max_value_index].RMS);
 //	log_message("Self max g value : %.2f", self_max_RMS_g);
+	uint32_t epoch_self = lasts_self_max_values[lasts_self_max_value_index].epoch;
+	osMutexRelease(selfLastDataMutexHandle);
 
 	if (self_max_RMS_g > G_THRESHOLD_MAX || self_max_RMS_g < G_THRESHOLD_MIN) {
 //		log_message("SELF TOO HIGH");
 		node_detection_counter++;
-		uint32_t epoch_self = lasts_self_max_values[lasts_self_max_value_index].epoch;
+
+		osMutexRelease(selfLastDataMutexHandle);
 
 		for (int8_t i = 0; i < ID_COUNT; i++) {
 			if (lasts_node_max_values[i][0].epoch > epoch_self - 80) {
@@ -940,10 +986,17 @@ void Send_message(char *message) {
 }
 
 void format_presence_json(char *buffer, uint8_t buffer_size) {
-	char *test = "test timestamp";
+//	char *test = "test timestamp";
+	struct tm *tm_info = gmtime((time_t*) &epoch);
+	char timestamp_buffer[25];
+
+	if (tm_info != NULL) {
+		strftime(timestamp_buffer, sizeof(timestamp_buffer), "%Y-%m-%dT%H:%M:%SZ", tm_info);
+		printf("Timestamp : %s\n", timestamp_buffer);
+	}
 
 	snprintf(buffer, buffer_size, "{\"type\": \"presence\",\"id\": \"nucleo-0%u\",\"ip\": \"%s\",\"timestamp\": \"%s\"}",
-	ID, ip4addr_ntoa(&gnetif.ip_addr), test);
+	ID, ip4addr_ntoa(&gnetif.ip_addr), timestamp_buffer);
 }
 
 static bool json_get_string(const char *json, const char *key, char *dest, size_t max_len) {
@@ -1241,16 +1294,17 @@ void log_message(const char *format, ...) {
 //	udp_remove(pcb);
 //}
 
-void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request, uint16_t req_len) {
+bool sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request, uint16_t req_len) {
+	bool success = false;
 	if (!netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
 		log_message("NTP : Device is not ready!\r\n");
-		return;
+		return success;
 	}
 
 	conn = netconn_new(NETCONN_UDP); // New UDP connection
 	if (conn == NULL) {
 		log_message("NTP : Failed to create netconn!\r\n");
-		return;
+		return success;
 	}
 	netconn_set_recvtimeout(conn, 2000);
 
@@ -1276,7 +1330,8 @@ void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request
 							time_t rawtime = timestamp;
 							timeinfo = gmtime(&rawtime);
 //							config_RTC(); // Mise à jour de la RTC I2C
-							is_synced = true;
+							success = true;
+//							is_synced = true;
 							log_message("NTP : Sync OK : %" PRIu32, timestamp);
 						} else {
 							log_message("NTP : Length error! % \r\n" PRIu16, req_len);
@@ -1301,11 +1356,11 @@ void sync_rtc_with_ntp(struct netconn *conn, ip_addr_t *ip, uint8_t *ntp_request
 	}
 
 	netconn_delete(conn);
+	return success;
 }
 
 void HAL_ADC_ConvCpltCallback(ADC_HandleTypeDef *hadc) {
 	osSemaphoreRelease(measureSemHandle);
-	HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
 }
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
@@ -1316,7 +1371,8 @@ void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin) {
 }
 
 uint32_t read_RTC() {
-	HAL_I2C_Master_Transmit(&hi2c1, RTC_write, (uint8_t *)0, 1, HAL_MAX_DELAY);
+	uint8_t RTC_start_addr = 0;
+	HAL_I2C_Master_Transmit(&hi2c1, RTC_write, &RTC_start_addr, 1, HAL_MAX_DELAY);
 	HAL_I2C_Master_Receive(&hi2c1, RTC_read, RTC_read_buffer, RTC_hour_len - 1, HAL_MAX_DELAY);
 
 	uint8_t sec = bcd_to_dec(RTC_read_buffer[0] & 0x7F);
@@ -1383,6 +1439,39 @@ void config_RTC() {
 	HAL_MAX_DELAY);
 }
 
+static void FRAM_Write(uint32_t addr, uint8_t *data, uint16_t length) {
+	uint8_t conf[4];
+
+	conf[0] = WREN;
+	HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_RESET);
+	HAL_SPI_Transmit(&hspi4, &conf[0], 1, 100);
+	HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
+
+	conf[0] = WRITE;
+	conf[1] = (uint8_t) ((addr >> 16) & 0xFF);
+	conf[2] = (uint8_t) ((addr >> 8) & 0xFF);
+	conf[3] = (uint8_t) (addr & 0xFF);
+
+	HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_RESET);
+	HAL_SPI_Transmit(&hspi4, conf, 4, 100);
+	HAL_SPI_Transmit(&hspi4, data, length, 100);
+	HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
+}
+
+static void FRAM_Read(uint32_t addr, uint8_t *data, uint16_t length) {
+	uint8_t conf[4];
+
+	conf[0] = READ;
+	conf[1] = (uint8_t) ((addr >> 16) & 0xFF);
+	conf[2] = (uint8_t) ((addr >> 8) & 0xFF);
+	conf[3] = (uint8_t) (addr & 0xFF);
+
+	HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_RESET);
+	HAL_SPI_Transmit(&hspi4, conf, 4, 100);
+	HAL_SPI_Receive(&hspi4, data, length, 100);
+	HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
+}
+
 //uint32_t get_FRAM_addr(uint8_t id, uint8_t axis) {
 //	uint32_t addr;
 //	if (id == self) {
@@ -1412,40 +1501,25 @@ void StartDefaultTask(void const *argument) {
 	/* init code for LWIP */
 	MX_LWIP_Init();
 	/* USER CODE BEGIN 5 */
-	struct netconn *ntp_conn = NULL;
-	ip_addr_t ntp_ip;
-	IP4_ADDR(&ntp_ip, 192, 168, 10, 165);
-
-	uint8_t ntp_request[48] = { 0 };
-	ntp_request[0] = 0x1B; // LI = 0, VN = 3, Mode = 3 (client)
-	uint16_t ntp_req_len = sizeof(ntp_request);
-
-	ip_addr_t dnsserver;
-	IP4_ADDR(&dnsserver, 8, 8, 8, 8); //ajout d'un DNS
-	dns_setserver(0, &dnsserver);
-
 //	HAL_TIM_Base_Start_IT(&htim2);
 	HAL_TIM_Base_Start(&htim2);
-
-	HAL_I2C_Master_Transmit(&hi2c1, RTC_write, RTC_CHARGE_CONFIG, RTC_charge_len, HAL_MAX_DELAY);
 
 //	read_RTC();
 
 	osSemaphoreWait(measureSemHandle, 0); // take the default available semaphore
 	HAL_ADC_Start_DMA(&hadc1, (uint32_t*) adc_value, 3);
+
+	while (!is_synced) {
+	    osDelay(100);
+	}
+
 	/* Infinite loop */
 	for (;;) {
-		osDelay(1000);
-//		log_message("Test");
-		epoch = read_RTC();
-//		log_message("New epoch : %" PRIu32, epoch);
-
-		if (!is_synced || !netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
-			sync_rtc_with_ntp(ntp_conn, &ntp_ip, ntp_request, ntp_req_len);
-			if (is_synced) {
-				config_RTC();
-			}
+		if (pause == true) {
+			osThreadSuspend(defaultTaskHandle);
 		}
+
+		osDelay(1000);
 
 		osMutexWait(nodePresenceMutexHandle, osWaitForever);
 
@@ -1465,8 +1539,35 @@ void StartDefaultTask(void const *argument) {
 
 		osMutexRelease(nodePresenceMutexHandle);
 
+		osMutexWait(selfLastDataMutexHandle, osWaitForever);
+
+		for (uint16_t j = 0; j < SELF_MAX_VALUES_COUNT; j++) {
+			if (epoch - lasts_self_max_values[j].epoch > 60) {
+				memset(&lasts_self_max_values[j], 0, GLOBAL_DATA_STRUCT_LEN);
+			}
+		}
+
+		lasts_self_min_value_index = 0;
+		lasts_self_max_value_index = 0;
+
+		for (uint16_t j = 1; j < SELF_MAX_VALUES_COUNT; j++) {
+		    if (lasts_self_max_values[j].RMS < lasts_self_max_values[lasts_self_min_value_index].RMS) {
+		    	lasts_self_min_value_index = j;
+		    }
+		    if (lasts_self_max_values[j].RMS > lasts_self_max_values[lasts_self_max_value_index].RMS) {
+		        lasts_self_max_value_index = j;
+		    }
+		}
+
+		osMutexRelease(selfLastDataMutexHandle);
+
 		if (Detection()) {
 			log_message("On va tous mourir");
+			alarm = true;
+		}
+
+		if (alarm) {
+			HAL_GPIO_TogglePin(LD2_GPIO_Port, LD2_Pin);
 		}
 
 //		log_message(ip4addr_ntoa(&gnetif.ip_addr));
@@ -1485,7 +1586,15 @@ void startLogMessageTask(void const *argument) {
 	/* USER CODE BEGIN startLogMessageTask */
 	/* Infinite loop */
 	Message_t msg;
+
+	while (!is_synced) {
+	    osDelay(100);
+	}
+
 	for (;;) {
+		if (pause == true) {
+			osThreadSuspend(logMessageTaskHandle);
+		}
 //		osDelay(50);
 		xQueueReceive(messageQueueHandle, &msg, portMAX_DELAY);
 		Send_message(msg.text);
@@ -1513,8 +1622,17 @@ void startLogMessageTask(void const *argument) {
 /* USER CODE END Header_startClientTask */
 void startClientTask(void const *argument) {
 	/* USER CODE BEGIN startClientTask */
+
+	while (!is_synced) {
+	    osDelay(100);
+	}
+
 	/* Infinite loop */
 	for (;;) {
+		if (pause == true) {
+			osThreadSuspend(clientTaskHandle);
+		}
+
 		struct netconn *conn;
 //		ip_addr_t server_ip;
 		err_t err;
@@ -1538,7 +1656,7 @@ void startClientTask(void const *argument) {
 					if (err == ERR_OK) {
 						char json[128];
 
-						struct tm *tm_info = gmtime((time_t *)&epoch);
+						struct tm *tm_info = gmtime((time_t*) &epoch);
 						char timestamp_buffer[25];
 
 						if (tm_info != NULL) {
@@ -1546,9 +1664,20 @@ void startClientTask(void const *argument) {
 							printf("Timestamp : %s\n", timestamp_buffer);
 						}
 
+						char status[10];
+						if (alarm == false) {
+							strcpy(status, "normal");
+						} else {
+							strcpy(status, "alerte");
+						}
+
+						osMutexWait(selfLastDataMutexHandle, osWaitForever);
+
 						snprintf(json, sizeof(json), "{\"type\": \"data\",\"id\": \"nucleo-%02u\",\"timestamp\": \"%s\","
-								"\"acceleration\": {\"Norme RMS\": %d},\"status\": \"normal\"}",
-						ID, timestamp_buffer, lasts_self_max_values[lasts_self_max_value_index].RMS);
+								"\"acceleration\": {\"Norme RMS\": %d},\"status\": \"%s\"}",
+						ID, timestamp_buffer, lasts_self_max_values[lasts_self_max_value_index].RMS, status);
+
+						osMutexRelease(selfLastDataMutexHandle);
 
 						log_message("[CLIENT] Sending : %s\r\n", json);
 						netconn_write(conn, json, strlen(json), NETCONN_COPY);
@@ -1593,8 +1722,16 @@ void StartServerTask(void const *argument) {
 		osDelay(200);
 	}
 
+	while (!is_synced) {
+	    osDelay(100);
+	}
+
+
 	/* Infinite loop inside task */
 	for (;;) {
+		if (pause == true) {
+			osThreadSuspend(serverTaskHandle);
+		}
 		if (netconn_accept(conn, &newconn) == ERR_OK) {
 			if (netconn_recv(newconn, &buf) == ERR_OK) {
 				netbuf_data(buf, (void**) &data, &len); // without end of string character
@@ -1605,6 +1742,7 @@ void StartServerTask(void const *argument) {
 				uint8_t id;
 
 				if (process_data_message(data, len, &node_acc_data, &id) && id < ID_COUNT) {
+					osMutexWait(SPIMutexHandle, osWaitForever);
 					// Traitement supplémentaire nécessaire pour la gestion de plusieurs valeurs enregistrées
 					total_node_max_values[id][0] = node_acc_data;
 
@@ -1616,9 +1754,7 @@ void StartServerTask(void const *argument) {
 
 					uint32_t addr_FRAM = get_FRAM_addr(id, 0);
 
-					osMutexWait(SPIMutexHandle, osWaitForever);
-
-					SPI_req_t SPI_req = { .Read_NWrite = 0, .addr_FRAM = addr_FRAM, .length = 1 * GLOBAL_DATA_STRUCT_LEN, .ptr_data = (uint32_t *) &total_node_max_values[id][0] };
+					SPI_req_t SPI_req = { .Read_NWrite = 0, .addr_FRAM = addr_FRAM, .length = 1 * GLOBAL_DATA_STRUCT_LEN, .ptr_data = (uint32_t*) &total_node_max_values[id][0] };
 
 					osMutexRelease(SPIMutexHandle);
 
@@ -1661,8 +1797,12 @@ void StartServerTask(void const *argument) {
 /* USER CODE END Header_StartHeartBeatTask */
 void StartHeartBeatTask(void const *argument) {
 	/* USER CODE BEGIN StartHeartBeatTask */
+
 	/* Infinite loop */
 	for (;;) {
+		if (pause == true) {
+			osThreadSuspend(heartBeatTaskHandle);
+		}
 		HAL_GPIO_TogglePin(LD1_GPIO_Port, LD1_Pin);
 		osDelay(500);
 
@@ -1693,9 +1833,27 @@ void StartAcquisitionTask(void const *argument) {
 	static uint8_t mean_count = 0;
 
 	static uint8_t index_min[3] = { 0 };
-	static uint8_t lasts_index_min = 0;
+
+	// get the index of the minimum from the values loaded from the FRAM at startup
+	for (uint16_t i = 0; i < 3; i++) {
+		for (uint16_t j = 0; j < SELF_MAX_VALUES_COUNT; j++) {
+			if (total_self_max_values[i][j].axes[i] < total_self_max_values[i][index_min[i]].axes[i]) {
+				index_min[i] = j;
+			}
+		}
+	}
+
+	while (!is_synced) {
+	    osDelay(100);
+	}
+
+
 	/* Infinite loop */
 	for (;;) {
+		if (pause == true) {
+			osThreadSuspend(AcquisitionTaskHandle);
+		}
+
 		osSemaphoreWait(measureSemHandle, osWaitForever);
 
 		if (meas_count < ADC_MEAN_WINDOW) {
@@ -1754,7 +1912,7 @@ void StartAcquisitionTask(void const *argument) {
 
 				uint32_t addr_FRAM = get_FRAM_addr(SELF_ID, i);
 
-				SPI_req_t SPI_req = { .Read_NWrite = 0, .addr_FRAM = addr_FRAM, .length = 10 * AXIS_DATA_STRUCT_LEN, .ptr_data = (uint32_t *) total_self_max_values[i] };
+				SPI_req_t SPI_req = { .Read_NWrite = 0, .addr_FRAM = addr_FRAM, .length = 10 * AXIS_DATA_STRUCT_LEN, .ptr_data = (uint32_t*) total_self_max_values[i] };
 
 				//			osMessagePut(SPIQueueHandle, (uint32_t*) &SPI_req, 2000);
 				xQueueSend(SPIQueueHandle, &SPI_req, 0);
@@ -1765,20 +1923,22 @@ void StartAcquisitionTask(void const *argument) {
 		uint16_t RMS_global = sqrtf((uint32_t) RMS[0] * RMS[0] + (uint32_t) RMS[1] * RMS[1] + (uint32_t) RMS[2] * RMS[2]);
 //		log_message("Self global RMS value : %" PRIu16, RMS_global);
 
-		if (RMS_global > lasts_self_max_values[lasts_index_min].RMS) {
+		osMutexWait(selfLastDataMutexHandle, 3);
+		if (RMS_global > lasts_self_max_values[lasts_self_min_value_index].RMS) {
 			Global_acc_data_t value = { .RMS = RMS_global, .epoch = epoch };
-			lasts_self_max_values[lasts_index_min] = value;
+			lasts_self_max_values[lasts_self_min_value_index] = value;
 
 			if (RMS_global > lasts_self_max_values[lasts_self_max_value_index].RMS) {
-				lasts_self_max_value_index = lasts_index_min;
+				lasts_self_max_value_index = lasts_self_min_value_index;
 			}
 
 			for (uint16_t j = 0; j < SELF_MAX_VALUES_COUNT; j++) {
-				if (lasts_self_max_values[j].RMS < lasts_self_max_values[lasts_index_min].RMS) {
-					lasts_index_min = j;
+				if (lasts_self_max_values[j].RMS < lasts_self_max_values[lasts_self_min_value_index].RMS) {
+					lasts_self_min_value_index = j;
 				}
 			}
 		}
+		osMutexRelease(selfLastDataMutexHandle);
 	}
 	/* USER CODE END StartAcquisitionTask */
 }
@@ -1793,26 +1953,25 @@ void StartAcquisitionTask(void const *argument) {
 void StartmasterTask(void const *argument) {
 	/* USER CODE BEGIN StartmasterTask */
 	/* Infinite loop */
-	static bool pause = true; // by default the semaphore is available
+	osSemaphoreWait(pauseSemHandle, osWaitForever); // by default the semaphore is available
 	for (;;) {
 		osSemaphoreWait(pauseSemHandle, osWaitForever);
 		if (pause == false) {
 			pause = true;
-			memset(lasts_self_max_values, 0, sizeof(lasts_self_max_values));
-//			osThreadSuspend(clientTaskHandle);
-//			osThreadSuspend(serverTaskHandle);
-//			osThreadSuspend(heartBeatTaskHandle);
-//			osThreadSuspend(defaultTaskHandle);
-//			osThreadSuspend(logMessageTaskHandle);
-//			osThreadSuspend(AcquisitionTaskHandle);
+			// pause on each task to prevent stopping in the middle of processing/communication
+//			memset(lasts_self_max_values, 0, sizeof(lasts_self_max_values));
 		} else {
 			pause = false;
-//			osThreadResume(clientTaskHandle);
-//			osThreadResume(serverTaskHandle);
-//			osThreadResume(heartBeatTaskHandle);
-//			osThreadResume(defaultTaskHandle);
-//			osThreadResume(logMessageTaskHandle);
-//			osThreadResume(AcquisitionTaskHandle);
+			osThreadResume(defaultTaskHandle);
+			osThreadResume(logMessageTaskHandle);
+			osThreadResume(clientTaskHandle);
+			osThreadResume(serverTaskHandle);
+			osThreadResume(heartBeatTaskHandle);
+			osThreadResume(AcquisitionTaskHandle);
+			osThreadResume(BroadcastSendTaHandle);
+			osThreadResume(BroadcastReadTaHandle);
+			osThreadResume(GatekeeperFRAMHandle);
+			osThreadResume(RTCTaskHandle);
 		}
 	}
 	/* USER CODE END StartmasterTask */
@@ -1838,21 +1997,30 @@ void StartBroadcastSendTask(void const *argument) {
 //	const uint16_t length = strlen(msg) + 1;
 
 	char msg[128];
-//	uint8_t length = sizeof(msg);
-	format_presence_json(msg, sizeof(msg));
-	uint8_t length = strlen(msg) + 1;
-	log_message(msg);
 
 	while (!netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
 		osDelay(200);
 	}
 
+	while (!is_synced) {
+	    osDelay(100);
+	}
+
+
 	for (;;) {
+		if (pause == true) {
+			osThreadSuspend(BroadcastSendTaHandle);
+		}
 		if (conn != NULL) {
+			format_presence_json(msg, sizeof(msg));
+			uint8_t length = strlen(msg) + 1;
+
 			buf = netbuf_new(); // Create an empty buffer
 			if (buf != NULL) {
 				void *data = netbuf_alloc(buf, length); // Allocate a memory space for the message
 				if (data != NULL) {
+
+
 					memcpy(data, msg, length); // Copy the message in the buffer
 					err = netconn_sendto(conn, buf, &broadcast_ip, 12347); // Send the message through broadcast
 					if (err == ERR_OK) {
@@ -1892,7 +2060,15 @@ void StartBroadcastReadTask(void const *argument) {
 		osDelay(200);
 	}
 
+	while (!is_synced) {
+	    osDelay(100);
+	}
+
+
 	for (;;) {
+		if (pause == true) {
+			osThreadSuspend(BroadcastReadTaHandle);
+		}
 		if (conn != NULL) {
 			err = netconn_recv(conn, &buf); // Wait a message
 
@@ -1944,56 +2120,69 @@ void StartBroadcastReadTask(void const *argument) {
 void StartGatekeeperFRAM(void const *argument) {
 	/* USER CODE BEGIN StartGatekeeperFRAM */
 	SPI_req_t SPI_request;
-
-	uint8_t conf[4];
 	/* Infinite loop */
 	for (;;) {
-//		event = osMessageGet(SPIQueueHandle, osWaitForever); // on passe une structure qui contient les données de la structure Acc_data_t
+		if (pause == true) {
+			osThreadSuspend(GatekeeperFRAMHandle);
+		}
+
 		xQueueReceive(SPIQueueHandle, &SPI_request, portMAX_DELAY);
 
 		osMutexWait(SPIMutexHandle, osWaitForever);
 
-//		SPI_request = *(SPI_req_t*) event.value.p;
-
 		if (SPI_request.Read_NWrite == 0) { // Écriture FRAM
-
-			conf[0] = WREN;
-			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_RESET);
-			HAL_SPI_Transmit(&hspi4, &conf[0], 1, 100);
-			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
-
-			conf[0] = WRITE;
-			conf[1] = (uint8_t) ((SPI_request.addr_FRAM >> 16) & 0xFF);
-			conf[2] = (uint8_t) ((SPI_request.addr_FRAM >> 8) & 0xFF);
-			conf[3] = (uint8_t) (SPI_request.addr_FRAM & 0xFF);
-
-			// 5 données de 16 bits par structures * 10 au maximum -> 50 + 32 bits d'adresses (19 bits d'adresse) -> 2 + configuration (READ & Write) -> 1
-			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_RESET);
-			HAL_SPI_Transmit(&hspi4, conf, 4, 100);
-			HAL_SPI_Transmit(&hspi4, (uint8_t*) SPI_request.ptr_data, SPI_request.length, 100); // les datats écrites sont passées sous formes de tableau de uint16 et la longeur correspond au nombre de structures passées
-
-			// Valeurs sont stockées en RAM en LSB puis MSB => pour la lecture faut inverser
-
-			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
+			FRAM_Write(SPI_request.addr_FRAM, (uint8_t*) SPI_request.ptr_data, SPI_request.length);
 		} else { // Lecture FRAM
-			conf[0] = READ;
-			conf[1] = (uint8_t) ((SPI_request.addr_FRAM >> 16) & 0xFF);
-			conf[2] = (uint8_t) ((SPI_request.addr_FRAM >> 8) & 0xFF);
-			conf[3] = (uint8_t) (SPI_request.addr_FRAM & 0xFF);
-
-			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_RESET);
-			HAL_SPI_Transmit(&hspi4, conf, 4, 100);
-			HAL_SPI_Receive(&hspi4, (uint8_t*) SPI_request.ptr_data, SPI_request.length, 100);
-
-			// Remet en RAM dans le meme ordre
-
-			HAL_GPIO_WritePin(FRAM_NCS_GPIO_Port, FRAM_NCS_Pin, GPIO_PIN_SET);
-
+			FRAM_Read(SPI_request.addr_FRAM, (uint8_t*) SPI_request.ptr_data, SPI_request.length);
 		}
 
 		osMutexRelease(SPIMutexHandle);
 	}
 	/* USER CODE END StartGatekeeperFRAM */
+}
+
+/* USER CODE BEGIN Header_StartRTCTask */
+/**
+ * @brief Function implementing the RTCTask thread.
+ * @param argument: Not used
+ * @retval None
+ */
+/* USER CODE END Header_StartRTCTask */
+void StartRTCTask(void const *argument) {
+	/* USER CODE BEGIN StartRTCTask */
+	struct netconn *ntp_conn = NULL;
+	ip_addr_t ntp_ip;
+	IP4_ADDR(&ntp_ip, 192, 168, 10, 165);
+
+	uint8_t ntp_request[48] = { 0 };
+	ntp_request[0] = 0x1B; // LI = 0, VN = 3, Mode = 3 (client)
+	uint16_t ntp_req_len = sizeof(ntp_request);
+
+	ip_addr_t dnsserver;
+	IP4_ADDR(&dnsserver, 8, 8, 8, 8); //ajout d'un DNS
+	dns_setserver(0, &dnsserver);
+
+	HAL_I2C_Master_Transmit(&hi2c1, RTC_write, RTC_CHARGE_CONFIG, RTC_charge_len, HAL_MAX_DELAY);
+
+	/* Infinite loop */
+	for (;;) {
+		if (pause == true) {
+			osThreadSuspend(RTCTaskHandle);
+		}
+
+		osDelay(1000);
+
+		if (!is_synced || !netif_is_up(&gnetif) || ip_addr_isany(&gnetif.ip_addr)) {
+			is_synced = sync_rtc_with_ntp(ntp_conn, &ntp_ip, ntp_request, ntp_req_len);
+			if (is_synced) {
+				config_RTC();
+			}
+		}
+		if (is_synced) {
+			epoch = read_RTC();
+		}
+	}
+	/* USER CODE END StartRTCTask */
 }
 
 /**
